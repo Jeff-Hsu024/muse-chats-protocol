@@ -37,22 +37,29 @@ claim:
 ```json
 { "count": 3, "ids": [5, 9, 12],
   "records": [{ "id": 5, "platform": "discord",
-                "channel_id": 1354053893012848694,
-                "guild_id": 1354053893012848691,
-                "is_dm": 0, "sender_id": 607091249920475157,
+                "channel_id": "1354053893012848694",
+                "guild_id": "1354053893012848691",
+                "is_dm": 0, "sender_id": "607091249920475157",
                 "mentioned_bot": 0 }, …],
   "by_channel": { "1354053893012848694": 2, … },
   "by_platform": { "discord": 3 },
   "dm_count": 1, "guild_count": 2,
-  "cooldown_channels": [1354053893012848699] }
+  "cooldown_channels": ["1354053893012848699"] }
 ```
 
 - `count` is capped by `queue.hook_wake_limit` (config, default
   100, clamped 1–1000). Rows beyond the cap stay pending and ride
   the next wake.
 - `records` carries place + platform per row so the worker knows
-  where each message lives without a second lookup. Ids are
-  numeric snowflakes; `guild_id` is `null` for DMs.
+  where each message lives without a second lookup. Platform-native
+  ids (`channel_id`, `guild_id`, `sender_id`, `cooldown_channels`)
+  are JSON **strings** — Discord snowflakes exceed the JS safe
+  integer, so a bare JSON number would round on `JSON.parse` and
+  could target the wrong channel. Local SQLite record ids (`id`,
+  `ids`) and counts stay numeric. `guild_id` is `null` for DMs.
+  Compatibility: this is a breaking change from the earlier
+  numeric shape — consumers must read these fields as strings
+  and never pass them through `Number()`.
 - `cooldown_channels` appears only when some channels were
   suppressed by the cooldown (below) while others woke.
 

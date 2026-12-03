@@ -38,6 +38,11 @@
  *       the following live runs wake, then suppress
  *   H19 an expired cooldown state (old timestamp) wakes again
  *   H20 queue.hook_cooldown_secs = 0 disables the cooldown
+ *   H21 snowflake round-trip: a snowflake beyond the JS safe
+ *       integer (1577935859003424850) survives the actual shell
+ *       hook output and Node JSON.parse with strict string
+ *       equality — channel_id / guild_id / sender_id are JSON
+ *       strings, never bare numbers (issue #4).
  *
  * Uses a minimal HATCH_HOOK_RUNTIME stub providing silent/wake/log
  * that print one parseable line each. Fake tokens only; the hook
@@ -150,7 +155,7 @@ function sha256(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-console.log("Hook tests (20)");
+console.log("Hook tests (21)");
 
 // H1: pending 0 -> silent.
 {
@@ -282,12 +287,12 @@ console.log("Hook tests (20)");
     d11.kind === "wake" &&
       d11.payload?.count === 3 &&
       Array.isArray(recs) && recs.length === 3 &&
-      recs[0].id === 5 && recs[0].platform === "discord" && recs[0].channel_id === Number(GUILD_CHANNEL) && recs[0].guild_id === Number(GUILD) &&
-      recs[0].is_dm === 0 && recs[0].sender_id === Number(OWNER) && recs[0].mentioned_bot === 0 &&
-      recs[1].id === 9 && recs[1].platform === "discord" && recs[1].channel_id === Number(DM_CHANNEL) && recs[1].guild_id === null &&
-      recs[1].is_dm === 1 && recs[1].sender_id === Number(OWNER) && recs[1].mentioned_bot === 1 &&
-      recs[2].id === 12 && recs[2].platform === "telegram" && recs[2].channel_id === Number(TELEGRAM_CHAT) &&
-      recs[2].guild_id === Number(TELEGRAM_CHAT) && recs[2].is_dm === 0 &&
+      recs[0].id === 5 && recs[0].platform === "discord" && recs[0].channel_id === GUILD_CHANNEL && recs[0].guild_id === GUILD &&
+      recs[0].is_dm === 0 && recs[0].sender_id === OWNER && recs[0].mentioned_bot === 0 &&
+      recs[1].id === 9 && recs[1].platform === "discord" && recs[1].channel_id === DM_CHANNEL && recs[1].guild_id === null &&
+      recs[1].is_dm === 1 && recs[1].sender_id === OWNER && recs[1].mentioned_bot === 1 &&
+      recs[2].id === 12 && recs[2].platform === "telegram" && recs[2].channel_id === TELEGRAM_CHAT &&
+      recs[2].guild_id === TELEGRAM_CHAT && recs[2].is_dm === 0 &&
       d11.payload?.by_channel?.[GUILD_CHANNEL] === 1 &&
       d11.payload?.by_channel?.[DM_CHANNEL] === 1 &&
       d11.payload?.by_channel?.[TELEGRAM_CHAT] === 1 &&
@@ -308,7 +313,7 @@ console.log("Hook tests (20)");
     d12.kind === "wake" && d12.payload?.count === 2 &&
       d12.payload?.dm_count === 0 && d12.payload?.guild_count === 2 &&
       d12.payload?.by_platform?.discord === 2 &&
-      d12.payload?.records?.every((r) => r.is_dm === 0 && r.guild_id === Number(GUILD) && r.platform === "discord"),
+      d12.payload?.records?.every((r) => r.is_dm === 0 && r.guild_id === GUILD && r.platform === "discord"),
     JSON.stringify(d12.raw),
   );
 }
@@ -421,7 +426,7 @@ const OTHER_SENDER = "123456789012345678";
     "H17 cooldown: owner channel wakes, non-owner channel suppressed + named",
     d.kind === "wake" &&
       JSON.stringify(d.payload?.ids) === JSON.stringify([1]) &&
-      JSON.stringify(d.payload?.cooldown_channels) === JSON.stringify([Number(OTHER_CHANNEL)]),
+      JSON.stringify(d.payload?.cooldown_channels) === JSON.stringify([OTHER_CHANNEL]),
     JSON.stringify(d.raw),
   );
 }
@@ -474,6 +479,34 @@ const OTHER_SENDER = "123456789012345678";
   );
 }
 
-console.log(`\ntest-hook: PASS ${pass}/20  FAIL ${fail}`);
+// H21: snowflake round-trip (issue #4). 1577935859003424850 is
+// beyond the JS safe integer (2^53-1): as a bare JSON number it
+// would parse to 1577935859003424768. It must come back as the
+// exact string through the actual shell hook output.
+{
+  const BIG = "1577935859003424850";
+  const home = makeHome("snowflake");
+  makeDb(home, [[1, "discord", BIG, BIG, 0, BIG, 0, "pending"]]);
+  const r = runHook(home);
+  const d = decision(r);
+  const raw = d.raw || "";
+  check(
+    "H21 snowflake round-trip: 1577935859003424850 stays an exact string",
+    d.kind === "wake" &&
+      d.payload?.records?.[0]?.channel_id === BIG &&
+      d.payload?.records?.[0]?.guild_id === BIG &&
+      d.payload?.records?.[0]?.sender_id === BIG &&
+      typeof d.payload?.records?.[0]?.channel_id === "string" &&
+      // The raw shell output must quote it, never emit it bare.
+      raw.includes(`"channel_id": "${BIG}"`) &&
+      !raw.includes(`"channel_id": ${BIG}`) &&
+      // Local record ids and counts stay numeric.
+      d.payload?.records?.[0]?.id === 1 &&
+      d.payload?.count === 1,
+    JSON.stringify(d.raw),
+  );
+}
+
+console.log(`\ntest-hook: PASS ${pass}/21  FAIL ${fail}`);
 if (failures.length) console.log(`failures: ${failures.join("; ")}`);
 process.exitCode = fail === 0 ? 0 : 1;

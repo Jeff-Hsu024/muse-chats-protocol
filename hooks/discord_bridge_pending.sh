@@ -15,14 +15,20 @@
 # where each message is without a second lookup:
 #   {"count": N, "ids": [...],
 #    "records": [{"id": N, "platform": "discord"|"telegram"|...,
-#                 "channel_id": N, "guild_id": N|null,
-#                 "is_dm": 0|1, "sender_id": N, "mentioned_bot": 0|1}, ...],
+#                 "channel_id": "1354…", "guild_id": "1354…"|null,
+#                 "is_dm": 0|1, "sender_id": "6070…", "mentioned_bot": 0|1}, ...],
 #    "by_channel": {"<channel_id>": count, ...},
 #    "by_platform": {"<platform>": count, ...},
 #    "dm_count": N, "guild_count": N}
-# All ids are numeric snowflakes (or null for guild_id on DMs), so
-# JSON is built by concatenation after validating every field is
-# numeric / 0|1 / null, and every platform is a safe lowercase
+# Platform-native ids (channel_id, guild_id, sender_id,
+# cooldown_channels) are JSON STRINGS — Discord snowflakes exceed
+# the JS safe integer, so a bare JSON number would round on
+# JSON.parse and could target the wrong channel. Local SQLite
+# record ids (`id`, `ids`) and counts stay numeric. Compatibility
+# note: consumers must read these fields as strings (never
+# Number()); before this change they were bare numbers.
+# All ids are validated as digit strings (or null for guild_id on
+# DMs) before emission, and every platform is a safe lowercase
 # token ([a-z][a-z0-9_-]*); any row failing validation is skipped,
 # never emitted. The per-wake row limit comes from config.json
 # `queue.hook_wake_limit` (default 100, clamped 1-1000). Config
@@ -256,9 +262,9 @@ if [ -n "$rows" ]; then
     case "$is_dm" in 0|1) ;; *) continue ;; esac
     case "$sender" in ''|*[!0-9]*) continue ;; esac
     case "$mentioned" in 0|1) ;; *) continue ;; esac
-    if [ -z "$guild" ]; then guild_json="null"; else guild_json="$guild"; fi
+    if [ -z "$guild" ]; then guild_json="null"; else guild_json="\"$guild\""; fi
     row_ids+=("$id")
-    row_frags+=("{\"id\": $id, \"platform\": \"$platform\", \"channel_id\": $channel, \"guild_id\": $guild_json, \"is_dm\": $is_dm, \"sender_id\": $sender, \"mentioned_bot\": $mentioned}")
+    row_frags+=("{\"id\": $id, \"platform\": \"$platform\", \"channel_id\": \"$channel\", \"guild_id\": $guild_json, \"is_dm\": $is_dm, \"sender_id\": \"$sender\", \"mentioned_bot\": $mentioned}")
     row_chans+=("$channel")
     row_plats+=("$platform")
     row_dms+=("$is_dm")
@@ -355,7 +361,7 @@ if [ -n "$cooled_list" ]; then
   cooled_arr=""
   for c in $cooled_list; do
     if [ -n "$cooled_arr" ]; then cooled_arr="$cooled_arr,"; fi
-    cooled_arr="$cooled_arr$c"
+    cooled_arr="$cooled_arr\"$c\""
   done
   cooled_json=", \"cooldown_channels\": [$cooled_arr]"
 fi

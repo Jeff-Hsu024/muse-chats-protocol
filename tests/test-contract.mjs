@@ -105,7 +105,22 @@ check(
   `schema=${JSON.stringify([...schemaCols].sort())}`,
 );
 
+// 6. Wake payload emits platform-native ids as JSON strings
+// (issue #4): the record fragment must quote channel_id,
+// guild_id and sender_id, and cooldown_channels must be a quoted
+// array — a bare number would round snowflakes on JSON.parse.
+// Local record ids (`"id": $id`) stay numeric.
+const frag = hook.match(/row_frags\+=\(\"\{[^"]*channel_id[^"]*\"\)/)?.[0] ?? "";
+check(
+  "6 wake payload quotes channel_id/guild_id/sender_id as strings",
+  hook.includes('\\"channel_id\\": \\"$channel\\"') &&
+    hook.includes('guild_json="\\"$guild\\""') &&
+    hook.includes('\\"sender_id\\": \\"$sender\\"') &&
+    hook.includes('cooled_arr="$cooled_arr\\"$c\\""'),
+  `frag=${JSON.stringify(frag)}`,
+);
+
 q.closeDb(db);
 
-console.log(`\ntest-contract: ${pass}/5 PASS, ${fail} FAIL`);
+console.log(`\ntest-contract: ${pass}/6 PASS, ${fail} FAIL`);
 process.exit(fail ? 1 : 0);
