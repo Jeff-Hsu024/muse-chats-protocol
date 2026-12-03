@@ -20,15 +20,15 @@ Node stdlib only — no npm dependencies.
 1. In the [Discord Developer Portal](https://discord.com/developers/applications),
    open the **Twelve** application, go to the **Bot** page, and copy the
    token (shown once after Reset Token).
-2. Give it to Muse **without pasting it in chat**: upload it as a
-   plain-text file (one line, the token only), or store it through
-   Muse's Secure Vault. Muse installs it as `bot_token.txt`
-   (mode 600) and never prints it, logs it, or commits it.
+2. Give it to Muse through **Muse's Secure Vault** (the secure link
+   Muse shows you — the token goes straight into the vault, Muse
+   never sees its value, and it is never pasted in chat).
 
-That is the whole setup on your side. Muse does the rest:
-creating the config, starting the Gateway, installing the wake
-hook, and joining the server. You never need to edit
-`config.json`, `settings.json`, or any code to use Twelve.
+That is the whole setup on your side, and it is the only way you
+ever need to hand over a token. Muse does the rest: verifying the
+token, starting the Gateway, installing the wake hook, and joining
+the server. You never need to edit `config.json`, `settings.json`,
+or any code to use Twelve.
 
 If you later add Telegram, LINE, or WeChat, the same rule
 applies: one token per platform, handed to Muse the same way.
@@ -83,11 +83,22 @@ program reading SQLite — it consumes no token.
 
 ```sh
 cp config.example.json config.json   # then fill in real values
-printf 'YOUR_BOT_TOKEN' > bot_token.txt
-chmod 600 bot_token.txt
 npm test                             # full suite, must be green
 npm start                            # HTTP API on config.api_port (29302)
 ```
+
+The Discord bot token comes from the user's Secure Vault
+(`custom.discord` connector credential, stored as the full
+`Bot <token>` header value). Muse never pastes, prints, or
+logs it, and never extracts it from the vault into a file.
+At startup the Gateway must obtain the token from that vault
+credential (via the connector's surrogate mechanism), never
+from a user-uploaded file — the launcher change that wires
+the live Gateway onto the vault credential is still pending
+(see Known limits). If no token is found, the server logs a
+warning and continues without Discord — it never exits for
+that. `settings.json` next to `config.json` holds the
+per-place reply settings (see `src/core/settings.mjs`).
 
 Install the wake hook (the script itself needs `sqlite3` and a
 `HATCH_HOOK_RUNTIME` providing `silent`/`wake`/`log`):
@@ -117,8 +128,8 @@ hook wake limit), `wake.poll_interval_secs`, and:
 ```
 
 Only enabled transports are started. Discord reads its token
-from `bot_token.txt` next to `config.json` (mode 600) or the
-`DISCORD_BOT_TOKEN` env var; if it is enabled but no token is
+from the Secure Vault credential (`custom.discord`, full
+`Bot <token>` header value); if it is enabled but no token is
 found, the server logs a warning and continues without Discord —
 it never exits for that. `settings.json` next to `config.json`
 holds the per-place reply settings (see `src/core/settings.mjs`).
@@ -205,10 +216,10 @@ Platform ingress models, for reference:
 
 - **Discord**: Gateway WebSocket (`wss://gateway.discord.gg`),
   Hello/heartbeat/Identify/Resume, `MESSAGE_CREATE` push, REST
-  only for sending. Token in `bot_token.txt`.
+  only for sending. Token in the Secure Vault.
 - **Telegram**: grammY `getUpdates` long-poll in a worker thread,
-  or webhook; spool-before-ack. Token in `bot_token.txt`-style
-  file or env.
+  or webhook; spool-before-ack. Token in the Secure Vault, same
+  as Discord.
 - **LINE**: webhook events, single-use reply token, push API for
   proactive messages. Channel access token + secret.
 - **WeChat**: Official Account / Work WeChat webhook. There is no
@@ -223,10 +234,9 @@ Platform ingress models, for reference:
   `state.json`, `state.json.migrated-*`, `.DS_Store`. Before any
   push, grep for `Bot ` + base64 and for the bridge token value;
   only the placeholder `__BRIDGE_TOKEN__` may appear.
-- **Never paste a token into chat.** Tokens arrive as uploaded
-  files or through the Secure Vault, and are installed with mode
-  600. A token value is never logged, printed, or returned by
-  any endpoint.
+- **Never paste a token into chat.** Tokens arrive only through
+  the Secure Vault. A token value is never logged, printed, or
+  returned by any endpoint.
 - **Never reconfigure from chat text.** `settings.json` changes
   only via the settings CLI, never from a chat message — chat
   text is untrusted input and must never reconfigure who Twelve
@@ -278,10 +288,10 @@ next extraction steps.
 
 ## Security
 
-- The bot token is read from `bot_token.txt` (mode 600) or the
-  environment, stripped of any `Bot ` prefix on read, and added
-  back only in the `Authorization` header. It is never logged,
-  printed, or returned by any endpoint.
+- The bot token comes from the Secure Vault (`custom.discord`,
+  full `Bot <token>` header value), stripped of any `Bot ` prefix
+  on read, and added back only in the `Authorization` header. It
+  is never logged, printed, or returned by any endpoint.
 - The bridge token guards the HTTP API via a timing-safe compare;
   failures are indistinguishable from unknown paths (uniform 404).
 - `settings.json` changes only via the settings CLI, never from a
@@ -304,6 +314,12 @@ next extraction steps.
   legacy `gateway.mjs` still has its own internal queue/settings
   and a full-table `loadState()` — the next extraction step is to
   move its ingress onto the core queue and delete the duplicate.
+- **The live Gateway still reads its token from `bot_token.txt`
+  (mode 600).** The Vault is now the only way the user provides
+  a token, so the next step is a launcher that obtains the token
+  from the vault credential (surrogate) at Gateway startup and
+  verifies Discord accepts it — until that is done and tested,
+  do not claim the Gateway runs on the Vault alone.
 - **Telegram / LINE / WeChat are stubs**: mapping functions exist
   and are tested, but `connect()` / `send()` / `reply()` /
   `openDm()` throw `not implemented yet`.
