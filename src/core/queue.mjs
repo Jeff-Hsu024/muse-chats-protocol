@@ -223,6 +223,15 @@ function setMeta(db, key, value) {
 
 /** @type {Map<DatabaseSync, string>} db instance -> path it was opened with */
 const dbPaths = new Map();
+/**
+ * One open handle per DB path: the same path returns the same
+ * instance (never two handles to one file), but different paths
+ * may be open at once — multi-instance tests run several servers
+ * in one process (issue #2). `dbInstance` is the most recently
+ * opened handle, used only by closeDb() with no argument.
+ * @type {Map<string, DatabaseSync>} path -> instance
+ */
+const dbInstances = new Map();
 let dbInstance = null;
 let dbPathUsed = null;
 
@@ -308,16 +317,11 @@ export function migrateStateJson(db, dbPath) {
  */
 export function openDb(dbPath, opts = {}) {
   const resolved = resolveDbPath(dbPath);
-  if (dbInstance && dbPathUsed === resolved) return dbInstance;
-  if (dbInstance) {
-    try {
-      dbInstance.close();
-    } catch {
-      /* ignore */
-    }
-    dbPaths.delete(dbInstance);
-    dbInstance = null;
-    dbPathUsed = null;
+  const cached = dbInstances.get(resolved);
+  if (cached) {
+    dbInstance = cached;
+    dbPathUsed = resolved;
+    return cached;
   }
   const existed = fs.existsSync(resolved);
   fs.mkdirSync(path.dirname(path.resolve(resolved)), { recursive: true });
@@ -326,6 +330,7 @@ export function openDb(dbPath, opts = {}) {
   ensureSchema(db);
   if (!existed && opts.migrate !== false) migrateStateJson(db, resolved);
   dbPaths.set(db, resolved);
+  dbInstances.set(resolved, db);
   dbInstance = db;
   dbPathUsed = resolved;
   return db;
@@ -346,6 +351,9 @@ export function closeDb(db) {
     /* already closed */
   }
   dbPaths.delete(target);
+  for (const [p, inst] of dbInstances) {
+    if (inst === target) dbInstances.delete(p);
+  }
   if (target === dbInstance) {
     dbInstance = null;
     dbPathUsed = null;

@@ -5,6 +5,12 @@
     }
   },
   "defaults": {
+    "a2a": {
+      "coordinator_id": "",
+      "max_invocations_per_task": 10,
+      "mode": "off",
+      "worker_ids": []
+    },
     "greeting": {
       "suppress_unaddressed": true
     },

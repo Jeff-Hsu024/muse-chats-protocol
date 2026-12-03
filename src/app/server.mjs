@@ -43,6 +43,18 @@
  * Own messages from the bot itself are never queued (discord
  * only: sender_id === bot_id).
  *
+ * Agent-to-agent invocation (issue #2, opt-in): when the
+ * per-place `a2a.mode` is "coordinator", a bot message carrying
+ * a ```twelve-invoke envelope from the configured coordinator,
+ * addressed to this bot, can enqueue — everything else from a
+ * bot sender is still dropped, so the default stays zero wake
+ * for bot messages. Outbound envelopes in /send and /reply are
+ * fenced before sending (only the coordinator dispatches, only
+ * to configured workers; results must correlate to an
+ * outstanding dispatch). Dedupe, terminal state and the
+ * per-task budget live in the `invocations` table in the queue
+ * DB; see src/core/invocation.mjs and docs/wake-behavior.md.
+ *
  * Queue access here uses TARGETED SQL via the queue.mjs helpers
  * (claimPending / getRecordById / updateRecord / queueCounts /
  * queueDbInfo) plus small targeted prepared statements for
@@ -100,6 +112,16 @@ import {
 } from "../core/settings.mjs";
 import { createTransport, listTransports } from "../core/transport.mjs";
 import { normalizeMessage, safeIdEqual } from "../core/message.mjs";
+import {
+  parseInvocationEnvelope,
+  validateInboundEnvelope,
+  validateOutboundEnvelope,
+  checkInboundInvocation,
+  checkOutboundInvocation,
+  commitInboundInvocation,
+  commitOutboundInvocation,
+  ensureInvocationSchema,
+} from "../core/invocation.mjs";
 import { getVersionInfo } from "./version.mjs";
 
 // Adapter imports register each platform in the core registry
@@ -494,6 +516,9 @@ export async function createServer(options = {}) {
           path.join(home, "queue.db"),
       );
   const db = options.db || openDb(dbPath);
+  // Issue #2: invocation store lives in the same DB; create it at
+  // startup so the table exists before any invocation arrives.
+  ensureInvocationSchema(db);
   const settingsPath = path.join(home, "settings.json");
   const dbDir = path.dirname(path.resolve(dbPath));
   const archiveDir = path.join(dbDir, "archive");
@@ -577,6 +602,96 @@ export async function createServer(options = {}) {
 
   const transports = new Map();
 
+  // Issue #2 — inbound agent-to-agent gate. Returns null to drop
+  // the message, or { envelope, dispatch } to enqueue it. The
+  // default stays zero wake for bot messages: only a valid
+  // structured envelope under an enabled a2a policy reaches the
+  // queue. All rejections are silent drops (logged, never queued)
+  // — ordinary bot chat, greetings, mentions and replies stay
+  // passive. `resolved` is the per-place settings for the message.
+  function checkBotInvocation(msg, resolved) {
+    const a2a = (resolved && resolved.a2a) || {};
+    if (a2a.mode !== "coordinator") return null;
+    if (resolved?.who?.replies === "off") return null;
+    const parsed = parseInvocationEnvelope(msg.text);
+    if (!parsed.ok) {
+      // No envelope block: ordinary bot chat. A malformed block is
+      // worth one log line — it is never queued either way.
+      if (parsed.error !== "no envelope") log(`a2a: dropped malformed envelope: ${parsed.error}`);
+      return null;
+    }
+    const envelope = parsed.envelope;
+    const staticCheck = validateInboundEnvelope(envelope, {
+      botId,
+      senderId: msg.sender_id,
+      senderIsBot: true,
+      coordinatorId: a2a.coordinator_id || "",
+      mode: a2a.mode,
+    });
+    if (!staticCheck.ok) {
+      log(`a2a: dropped inbound ${envelope.kind}: ${staticCheck.error}`);
+      return null;
+    }
+    const max = Number.isInteger(a2a.max_invocations_per_task)
+      ? a2a.max_invocations_per_task
+      : 10;
+    const checked = checkInboundInvocation(db, envelope, {
+      senderId: msg.sender_id,
+      coordinatorId: a2a.coordinator_id || "",
+      maxInvocationsPerTask: max,
+    });
+    if (!checked.ok) {
+      log(`a2a: dropped inbound ${envelope.kind} ${envelope.invocation_id}: ${checked.error}`);
+      return null;
+    }
+    return { envelope, dispatch: checked.dispatch };
+  }
+
+  // Issue #2 — outbound envelope gate, shared by /send and /reply.
+  // Returns null when the text carries no envelope, { envelope,
+  // dispatch } when it carries a valid one to commit after a
+  // successful send, or { error } to reject with 409 before
+  // anything is sent. `place` is the settings place string.
+  function prepareOutboundEnvelope(text, place) {
+    const parsed = parseInvocationEnvelope(text);
+    if (!parsed.ok) return parsed.error === "no envelope" ? null : { error: parsed.error };
+    const envelope = parsed.envelope;
+    const loaded = loadSettings(settingsPath);
+    const resolved = resolveSettings(place, loaded);
+    const a2a = (resolved && resolved.a2a) || {};
+    const staticCheck = validateOutboundEnvelope(envelope, {
+      botId,
+      senderId: botId,
+      coordinatorId: a2a.coordinator_id || "",
+      workerIds: Array.isArray(a2a.worker_ids) ? a2a.worker_ids : [],
+      mode: a2a.mode,
+    });
+    if (!staticCheck.ok) return { error: staticCheck.error };
+    const max = Number.isInteger(a2a.max_invocations_per_task)
+      ? a2a.max_invocations_per_task
+      : 10;
+    const checked = checkOutboundInvocation(db, envelope, {
+      senderId: botId,
+      coordinatorId: a2a.coordinator_id || "",
+      maxInvocationsPerTask: max,
+    });
+    if (!checked.ok) return { error: checked.error };
+    return { envelope, dispatch: checked.dispatch };
+  }
+
+  function commitOutbound(envelope, dispatch) {
+    try {
+      const res = commitOutboundInvocation(db, envelope, {
+        senderId: botId,
+        recipientId: envelope.to,
+        dispatch,
+      });
+      if (!res.ok) log(`a2a: outbound commit failed: ${res.error}`);
+    } catch (err) {
+      log(`a2a: outbound commit failed: ${err.message}`);
+    }
+  }
+
   // -- Ingress: canonical message -> queue, with settings gating. --
   function enqueueMessage(canonical) {
     const msg = normalizeMessage(canonical || {});
@@ -623,12 +738,6 @@ export async function createServer(options = {}) {
     if (isOwn) {
       return null;
     }
-    // Item 1: never queue another bot's messages (other agents' bots,
-    // webhook authors). The Discord adapter carries this as
-    // sender_is_bot on the canonical message.
-    if (msg.sender_is_bot === true) {
-      return null;
-    }
     if (messageId) {
       const dup = db
         .prepare("SELECT * FROM messages WHERE message_id = ? AND platform = ?")
@@ -651,7 +760,16 @@ export async function createServer(options = {}) {
     const resolved = resolveSettings(placeForRecord(record), loaded);
     const seenSet = getSeenGuildSenders(db);
     const seenInGuild = msg.sender_id != null && seenSet.has(String(msg.sender_id));
-    if (!decideEnqueue(record, resolved, ownerId, seenInGuild, botId)) {
+    // Item 1: never queue another bot's messages — EXCEPT a valid
+    // agent-to-agent invocation envelope under an enabled a2a
+    // policy (issue #2). The default (a2a off) still produces
+    // zero wake for every bot message; decideEnqueue itself still
+    // hard-rejects bot senders for the human path.
+    let invocation = null;
+    if (msg.sender_is_bot === true) {
+      invocation = checkBotInvocation(msg, resolved);
+      if (!invocation) return null;
+    } else if (!decideEnqueue(record, resolved, ownerId, seenInGuild, botId)) {
       return null;
     }
     const inserted = insertRecord(db, record);
@@ -694,6 +812,23 @@ export async function createServer(options = {}) {
       downloadAttachments(db, inserted, attachmentsDir).catch((err) => {
         log(`attachment download failed: record=${inserted.id} error=${err.message}`);
       });
+    }
+    // Issue #2: persist the accepted invocation (dedupe + terminal
+    // state) and, for a result, mark the outstanding dispatch
+    // completed. A commit failure is logged, never fatal — the
+    // queue row is already in, and the invocation_id dedupe will
+    // catch a redelivery.
+    if (invocation) {
+      try {
+        const res = commitInboundInvocation(db, invocation.envelope, {
+          senderId: msg.sender_id,
+          recipientId: botId,
+          dispatch: invocation.dispatch,
+        });
+        if (!res.ok) log(`a2a: inbound commit failed: ${res.error}`);
+      } catch (err) {
+        log(`a2a: inbound commit failed: ${err.message}`);
+      }
     }
     return inserted;
   }
@@ -1170,7 +1305,25 @@ export async function createServer(options = {}) {
           return;
         }
         const platform = body.platform || "discord";
+        // Issue #2: an outbound invocation envelope is validated
+        // and fenced BEFORE sending — a rejected envelope (not the
+        // coordinator, unknown worker, duplicate, stale result,
+        // terminal task, exhausted budget) never leaves this
+        // server. The place is the target channel's.
+        const guildForPlace = config.guild_id ? String(config.guild_id) : null;
+        const sendPlace =
+          guildForPlace && channel
+            ? `channel:${guildForPlace}:${channel}`
+            : guildForPlace
+              ? `server:${guildForPlace}`
+              : "defaults";
+        const outbound = prepareOutboundEnvelope(body.text || "", sendPlace);
+        if (outbound && outbound.error) {
+          sendJson(res, 409, { ok: false, error: outbound.error });
+          return;
+        }
         const [code, payload] = await sendThrough(platform, channel, body.text || "", { files });
+        if (code === 200 && outbound) commitOutbound(outbound.envelope, outbound.dispatch);
         sendJson(res, code, code === 200 ? { ...payload, channel_id: channel } : payload);
         return;
       }
@@ -1203,6 +1356,14 @@ export async function createServer(options = {}) {
         return;
       }
       const platform = rec.platform || "discord";
+      // Issue #2: an outbound invocation envelope (a worker's
+      // result, usually sent as a reply to the task) is fenced
+      // BEFORE sending, same as /send.
+      const replyOutbound = prepareOutboundEnvelope(body.text || "", placeForRecord(rec));
+      if (replyOutbound && replyOutbound.error) {
+        sendJson(res, 409, { ok: false, error: replyOutbound.error });
+        return;
+      }
       const [code, payload] = await sendThrough(platform, rec.channel_id, body.text || "", {
         files,
         record: rec,
@@ -1222,6 +1383,7 @@ export async function createServer(options = {}) {
         reply_text: body.text || "",
         claim_token: null,
       });
+      if (replyOutbound) commitOutbound(replyOutbound.envelope, replyOutbound.dispatch);
       sendJson(res, 200, { ok: true, id: rec.id, ...payload });
       return;
     }

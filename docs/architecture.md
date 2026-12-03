@@ -65,12 +65,19 @@ native destination when sending:
 ```
 
 Queue records are this Message plus queue fields (`id`,
-`message_id`, `guild_id`, `status`, `claimed_at`, `replied_at`,
-`acked_at`, `reply_text`, `created_at`, `updated_at`,
-`platform`). **All ids are digit strings, never `Number()`**:
+`message_id`, `guild_id`, `status`, `claimed_at`, `claim_token`,
+`claim_generation`, `replied_at`, `acked_at`, `reply_text`,
+`created_at`, `updated_at`, `platform`). **All ids are digit strings, never `Number()`**:
 Discord snowflakes exceed the JS safe integer (2^53 − 1), so
 `Number()` silently loses precision. Use `idStr` /
 `safeIdEqual` from `message.mjs`.
+
+A second table, `invocations`, holds agent-to-agent invocation
+state (issue #2): one row per invocation (`invocation_id`
+primary key, `task_id`, `kind`, `sender_id`, `recipient_id`,
+`parent_id`, `correlation_id`, `terminal`, `status`), so dedupe
+and terminal state survive restarts. See "Agent-to-agent
+invocation" in docs/wake-behavior.md.
 
 A `Place` is `{ kind: 'dm' | 'guild' | 'channel', server_id,
 channel_id }` — where a message came from and where a reply goes
@@ -85,9 +92,11 @@ back to (`placeForMessage`).
 3. `enqueueMessage()` drops the bot's own messages (discord:
    `sender_id === bot_id`) and any other bot sender's messages
    (`sender_is_bot`, Discord `author.bot` — item 1, 2026-12-03),
-   dedupes on `(message_id, platform)`, loads settings fresh,
-   resolves them for the message's place, and applies
-   `decideEnqueue` (`who.replies`, plus the DM policy
+   EXCEPT a valid agent-to-agent invocation envelope under an
+   enabled `a2a` policy (issue #2, opt-in, default off — see
+   docs/wake-behavior.md), dedupes on `(message_id, platform)`,
+   loads settings fresh, resolves them for the message's place,
+   and applies `decideEnqueue` (`who.replies`, plus the DM policy
    `who.dms_from` against the owner id and the seen-in-guild set
    kept in the queue DB's `meta` table). A bot's @ never counts as
    addressed either (item 2): `mentioned` is only derived from a

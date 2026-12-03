@@ -142,7 +142,9 @@ metadata first, word-list inference last):
 
 1. The bot's own messages, and **any bot sender** (Discord
    `author.bot`, incl. webhooks) — item 1. Bot messages never
-   enqueue in any mode.
+   enqueue in any mode, except a valid agent-to-agent invocation
+   envelope under an enabled `a2a` policy (see "Agent-to-agent
+   invocation" below).
 2. `who.replies = off` drops everything.
 3. DM access (`who.dms_from`): an unauthorised DM sender is
    dropped. A permitted DM is addressed to this bot by
@@ -197,11 +199,66 @@ off` still drops everything, including confirmations.
   `when-addressed` and is never caught by the "@ someone else"
   filter.
 - A **bot's** @ — including a bot's @everyone — never counts as
-  addressed (item 2); bot senders are dropped by rule 1 anyway.
+  addressed (item 2); bot senders are dropped by rule 1 anyway,
+  except for a valid agent-to-agent invocation envelope (below).
 - In `conversational` mode every non-filtered human message
   enqueues, addressed or not; in `when-addressed` mode only
   addressed ones do. DMs always count as addressed (subject to
   `who.dms_from`).
+
+## Agent-to-agent invocation (opt-in, issue #2)
+
+The anti-loop default stays: bot messages never wake anyone.
+A coordinator bot can still invoke a worker, but only through
+an explicit, structured envelope under an opt-in per-place
+policy — never through free-form mentions, replies, or
+greetings. There is no unrestricted `allowBots` and no
+keyword-only filter; the envelope and the authenticated
+identities are the control plane.
+
+- **Policy** (`settings.json`, per place, default off):
+  `a2a.mode` is `off` or `coordinator`; `a2a.coordinator_id`
+  is the one bot allowed to dispatch tasks to this instance;
+  `a2a.worker_ids` are the bots this instance (as coordinator)
+  may dispatch to; `a2a.max_invocations_per_task` (default 10)
+  bounds one task's whole tree (dispatches + results share one
+  budget; a new `task_id` starts a fresh budget). `who.replies
+  = off` still drops everything, including invocations.
+- **Envelope**: the message text carries a fenced block,
+  ```` ```twelve-invoke {json} ``` ````, with `kind` (`task` /
+  `ask` / `review` dispatch, `result` / `blocked` outcome),
+  `to` (recipient bot id), `task_id`, `invocation_id`,
+  `parent_id` / `correlation_id`, `terminal`, and `payload`.
+  Results must carry `correlation_id` — the dispatch they
+  answer. `from`, when present, must equal the authenticated
+  sender (Discord `author.id` inbound, the bot's own id
+  outbound); identity is matched on ids, never names or text.
+- **Inbound**: a bot message with no envelope is ordinary chat
+  and stays passive. A dispatch enqueues only when the sender
+  is the configured coordinator and `to` is this bot; a result
+  enqueues only when it correlates to an outstanding dispatch
+  from this coordinator, addressed to this bot, from the
+  dispatched worker. Rejected before queueing: unauthorized
+  sender, wrong recipient, malformed envelope, duplicate
+  `invocation_id` (even as a new Discord message id), stale
+  result, terminal task, exhausted budget.
+- **Outbound**: `/send` and `/reply` fence envelopes before
+  sending — only the coordinator dispatches, only to configured
+  workers; a result is sent only for a dispatch this bot
+  actually received. A rejected envelope answers 409 and never
+  leaves the server. A successful send records the invocation.
+- **State**: the `invocations` table in the queue DB persists
+  dedupe (`invocation_id` primary key) and terminal state. A
+  dispatch is `dispatched` while outstanding and becomes
+  `completed` / `blocked` when its result is accepted; a task
+  is terminal once a terminal result (`result` with
+  `terminal: true`, or `blocked`) was accepted for it, and
+  further envelopes for that `task_id` are stale. The same
+  queue and hook serve invocations — no new orchestrator.
+- **Delivery** is at-least-once, like the rest of the queue:
+  the fence stops two live claimants and all duplicates, but a
+  crashed worker can still produce a duplicate reply (see the
+  delivery contract above).
 
 ## Channel cooldown (merged wake, item 4)
 

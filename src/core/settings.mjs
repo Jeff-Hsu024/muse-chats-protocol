@@ -22,6 +22,13 @@
  *   greeting.suppress_unaddressed  boolean (default true) —
  *     suppress greeting-only messages that are NOT addressed
  *     to this bot, guild channels only (issue #5)
+ *   a2a.mode         off | coordinator (default off) — opt-in
+ *     agent-to-agent invocation for this place (issue #2)
+ *   a2a.coordinator_id  snowflake id of the bot allowed to
+ *     dispatch tasks to this instance ("" = none)
+ *   a2a.worker_ids   list of snowflake ids this instance (as
+ *     coordinator) may dispatch to
+ *   a2a.max_invocations_per_task  integer 1..1000 (default 10)
  *   style.length     brief | normal | detailed
  *   style.notes      string, clamped to 500 chars
  *   proactive.enabled  boolean
@@ -56,6 +63,12 @@ export const OWNER_USER_ID = "607091249920475157";
 export const DEFAULT_PLACE = {
   who: { replies: "conversational", dms_from: "shared-servers" },
   greeting: { suppress_unaddressed: true },
+  a2a: {
+    mode: "off",
+    coordinator_id: "",
+    worker_ids: [],
+    max_invocations_per_task: 10,
+  },
   style: { length: "normal", notes: "" },
   proactive: { enabled: false },
   privacy: { memory: true },
@@ -76,6 +89,16 @@ const SCHEMA = {
     values: ["owners", "shared-servers", "anyone"],
   },
   "greeting.suppress_unaddressed": { kind: "boolean" },
+  // Agent-to-agent invocation (issue #2): opt-in per place,
+  // default off. mode=coordinator enables the structured
+  // invocation envelope for this place; coordinator_id is the one
+  // bot allowed to dispatch tasks to this instance, worker_ids
+  // are the bots this instance (as coordinator) may dispatch to,
+  // and max_invocations_per_task bounds one task's whole tree.
+  "a2a.mode": { kind: "enum", values: ["off", "coordinator"] },
+  "a2a.coordinator_id": { kind: "snowflake" },
+  "a2a.worker_ids": { kind: "id_list" },
+  "a2a.max_invocations_per_task": { kind: "int", min: 1, max: 1000 },
   "style.length": { kind: "enum", values: ["brief", "normal", "detailed"] },
   "style.notes": { kind: "string", max: 500 },
   "proactive.enabled": { kind: "boolean" },
@@ -176,6 +199,28 @@ export function validateSetting(key, raw) {
       return { ok: false, error: `${key} must be a string (got ${JSON.stringify(raw)})` };
     }
     return { ok: true, value: raw.slice(0, rule.max) };
+  }
+  if (rule.kind === "snowflake") {
+    // A single Discord snowflake id, or "" for unset. Never Number().
+    if (typeof raw !== "string" || (raw !== "" && !/^\d+$/.test(raw))) {
+      return { ok: false, error: `${key} must be a digit-string snowflake id or "" (got ${JSON.stringify(raw)})` };
+    }
+    return { ok: true, value: raw };
+  }
+  if (rule.kind === "id_list") {
+    // A list of snowflake ids: a JSON array, or a comma-separated
+    // string from the CLI. Invalid entries are dropped; an empty
+    // list is valid (no workers).
+    const items = Array.isArray(raw)
+      ? raw
+      : typeof raw === "string"
+        ? raw.split(",")
+        : null;
+    if (items === null) {
+      return { ok: false, error: `${key} must be an array of snowflake ids (got ${JSON.stringify(raw)})` };
+    }
+    const ids = [...new Set(items.map((v) => String(v).trim()).filter((v) => /^\d+$/.test(v)))];
+    return { ok: true, value: ids };
   }
   return { ok: false, error: `unknown rule for ${key}` };
 }
@@ -558,6 +603,18 @@ function plainSummary(place, key, value) {
       return value
         ? `${label} greeting-only messages that are not addressed to Twelve are suppressed.`
         : `${label} greeting-only messages are no longer suppressed.`;
+    case "a2a.mode":
+      return value === "coordinator"
+        ? `${label} agent-to-agent invocation is on (coordinator mode).`
+        : `${label} agent-to-agent invocation is off.`;
+    case "a2a.coordinator_id":
+      return value
+        ? `${label} will accept dispatched tasks from bot ${value}.`
+        : `${label} has no coordinator bot configured.`;
+    case "a2a.worker_ids":
+      return `${label} may dispatch tasks to ${Array.isArray(value) ? value.length : 0} worker bot(s).`;
+    case "a2a.max_invocations_per_task":
+      return `${label} allows at most ${value} invocations per task.`;
     case "style.length":
       return `${label} replies will be ${value} in length.`;
     case "style.notes":
