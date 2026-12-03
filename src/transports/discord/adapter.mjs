@@ -17,8 +17,8 @@ import path from "node:path";
  *
  * Canonical Message shape (see task contract):
  *   { platform, platform_message_id, channel_id, server_id, is_dm,
- *     sender_id, sender_name, sender_display_name, text, mentioned,
- *     reply_to, attachments, timestamp }
+ *     sender_id, sender_name, sender_display_name, sender_is_bot,
+ *     text, mentioned, reply_to, attachments, timestamp }
  * All ids are STRINGS — Discord snowflakes exceed the JS safe integer,
  * so never Number() them.
  *
@@ -69,12 +69,16 @@ export function mapDiscordMessageToCanonical(msg, botId) {
   const author = msg.author ?? {};
   const content = msg.content ?? "";
   const referenced = msg.referenced_message ?? null;
+  // Item 1+2: Discord marks bot authors (including webhook authors)
+  // with author.bot. A bot's @ of Twelve never counts as addressed,
+  // so `mentioned` is only derived for human senders.
+  const senderIsBot = author.bot === true;
 
   // Mentioned if the content pings the bot (<@id> / <@!id>), if the
   // mentions array lists the bot, or if this message replies to one
-  // of the bot's own messages.
+  // of the bot's own messages — and only when a human sent it.
   let mentioned = false;
-  if (botIdStr) {
+  if (botIdStr && !senderIsBot) {
     if (
       content.includes(`<@${botIdStr}>`) ||
       content.includes(`<@!${botIdStr}>`)
@@ -99,6 +103,7 @@ export function mapDiscordMessageToCanonical(msg, botId) {
     sender_name: author.username ?? null,
     sender_display_name:
       author.global_name ?? author.display_name ?? author.username ?? null,
+    sender_is_bot: senderIsBot,
     text: content,
     mentioned,
     reply_to: referenced

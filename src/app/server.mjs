@@ -384,6 +384,12 @@ export async function createServer(options = {}) {
     if (platform === "discord" && botId && safeIdEqual(msg.sender_id, botId)) {
       return null;
     }
+    // Item 1: never queue another bot's messages (other agents' bots,
+    // webhook authors). The Discord adapter carries this as
+    // sender_is_bot on the canonical message.
+    if (msg.sender_is_bot === true) {
+      return null;
+    }
     const messageId = msg.platform_message_id;
     if (messageId) {
       const dup = db

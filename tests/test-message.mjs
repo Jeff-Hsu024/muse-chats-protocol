@@ -196,5 +196,20 @@ check(
   );
 }
 
-console.log(`\ntest-message: ${pass}/12 PASS, ${fail} FAIL`);
+// 13. isMentioned / normalizeMessage: a bot sender's @ never counts
+// as addressed (item 2), and the bot flag survives normalization.
+check(
+  "13 bot sender @ does not count as mentioned",
+  isMentioned({ mentioned: true, sender_is_bot: true }) === false &&
+    isMentioned({ text: `hey <@${BOT_ID}> look`, sender_is_bot: true }, BOT_ID) === false &&
+    isMentioned({ text: `hey <@${BOT_ID}> look` }, BOT_ID) === true &&
+    normalizeMessage({
+      sender_id: SENDER,
+      sender_is_bot: true,
+      text: "hi",
+    }).sender_is_bot === true &&
+    normalizeMessage({ sender_id: SENDER, text: "hi" }).sender_is_bot === false,
+);
+
+console.log(`\ntest-message: ${pass}/13 PASS, ${fail} FAIL`);
 process.exit(fail ? 1 : 0);

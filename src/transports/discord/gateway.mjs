@@ -593,6 +593,19 @@ function resolveSettings(raw, place = { kind: "defaults" }) {
 }
 
 /**
+ * True when the sender of a record / raw MESSAGE_CREATE payload is a
+ * bot. Accepts the canonical flag (sender_is_bot / author_is_bot) and
+ * the raw Discord form (author.bot === true, which also covers
+ * webhook messages, whose author is a bot user).
+ */
+function senderIsBot(input) {
+  if (!input || typeof input !== "object") return false;
+  if (input.sender_is_bot === true || input.author_is_bot === true) return true;
+  const author = input.author;
+  return author != null && typeof author === "object" && author.bot === true;
+}
+
+/**
  * Pure enqueue decision. Two calling conventions are supported:
  *
  * 1. decideEnqueue(input, opts) -> { enqueue, reason } where input
@@ -610,12 +623,21 @@ function resolveSettings(raw, place = { kind: "defaults" }) {
  * -> enqueue. DM + who.dms_from: owners -> owner only;
  * shared-servers -> owner or a sender seen in a guild channel;
  * anyone -> all. Own messages never queue (convention 1, bot_id).
+ *
+ * Item 1+2 (2026-12-03, Chieh confirmed): a bot sender never
+ * enqueues (reason "bot-sender"), and a bot's @ of Twelve never
+ * counts as addressed — `mentioned` is only derived from a human
+ * sender's content / reply-to. Own messages are checked first so
+ * the "own-message" reason is preserved (Twelve's own author.bot
+ * is true).
  */
 function decideEnqueue(input, a, b, c) {
   // Convention 2: (record, resolvedSettings, ownerId, seenInGuild).
   if (a && typeof a === "object" && "who" in a
     && (b === undefined || b === null || typeof b === "string")
     && (c === undefined || typeof c === "boolean")) {
+    // Item 1: bot senders never enqueue, in any mode.
+    if (senderIsBot(input)) return false;
     const s = a;
     const replies = getPath(s, "who.replies") || "conversational";
     if (replies === "off") return false;
@@ -633,6 +655,8 @@ function decideEnqueue(input, a, b, c) {
       }
       return true;
     }
+    // Item 2: only a human's mention counts as addressed; bot
+    // records are rejected above, so this only ever sees humans.
     if (replies === "when-addressed") return input?.mentioned_bot === true;
     return true;
   }
@@ -650,16 +674,25 @@ function decideEnqueue(input, a, b, c) {
   if (botIdValue && senderId !== null && senderId === botIdValue) {
     return { enqueue: false, reason: "own-message" };
   }
+  const botSender = senderIsBot(input);
+  let mentioned = Boolean(input?.mentioned_bot);
+  // Item 2: derive "addressed" only from a human sender. A bot's
+  // <@botId> ping or reply to Twelve's message never counts.
+  if (!botSender) {
+    if (!mentioned && botIdValue && typeof input?.content === "string") {
+      mentioned = input.content.includes(`<@${botIdValue}>`) || input.content.includes(`<@!${botIdValue}>`);
+    }
+    if (!mentioned && botIdValue && input?.referenced_message?.author?.id != null) {
+      mentioned = String(input.referenced_message.author.id) === botIdValue;
+    }
+  }
+  // Item 1: bot senders never enqueue, in any mode.
+  if (botSender) {
+    return { enqueue: false, reason: "bot-sender" };
+  }
   const isDm = typeof input?.is_dm === "boolean"
     ? input.is_dm
     : (input?.guild_id == null);
-  let mentioned = Boolean(input?.mentioned_bot);
-  if (!mentioned && botIdValue && typeof input?.content === "string") {
-    mentioned = input.content.includes(`<@${botIdValue}>`) || input.content.includes(`<@!${botIdValue}>`);
-  }
-  if (!mentioned && botIdValue && input?.referenced_message?.author?.id != null) {
-    mentioned = String(input.referenced_message.author.id) === botIdValue;
-  }
   const place = isDm
     ? { kind: "dm" }
     : { kind: "guild", guild_id: input?.guild_id != null ? String(input.guild_id) : null, channel_id: input?.channel_id != null ? String(input.channel_id) : null };
@@ -2026,6 +2059,13 @@ async function enqueueMessage(msg) {
   const author = msg.author || {};
   const authorId = author.id != null ? String(author.id) : null;
   if (authorId !== null && authorId === bid) return null; // never queue our own messages
+  // Item 1 (2026-12-03): never queue another bot's messages — this is
+  // the cut that breaks the bot-to-bot greeting loop at ingress.
+  // Discord sets author.bot on bot users and on webhook authors.
+  if (author.bot === true) {
+    log(`MESSAGE_CREATE skipped: msg=${messageId} channel=${channel} sender=${author.username || "?"} reason=bot-sender`);
+    return null;
+  }
   const guildId = msg.guild_id != null ? String(msg.guild_id) : null;
   const isDm = guildId === null;
   const channel = String(msg.channel_id);
@@ -2039,6 +2079,9 @@ async function enqueueMessage(msg) {
   }
 
   const content = msg.content || "";
+  // Item 2: bot authors are rejected above, so `mentioned` here only
+  // ever reflects a human's @ / reply-to — a bot pinging Twelve never
+  // counts as addressed.
   let mentioned = false;
   if (content.includes(`<@${bid}>`) || content.includes(`<@!${bid}>`)) mentioned = true;
   const refMsg = msg.referenced_message || null;

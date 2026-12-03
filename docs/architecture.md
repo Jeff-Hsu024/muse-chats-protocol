@@ -81,12 +81,15 @@ back to (`placeForMessage`).
 2. It calls its `onMessage` handler, which `server.mjs` wired to
    `enqueueMessage()`.
 3. `enqueueMessage()` drops the bot's own messages (discord:
-   `sender_id === bot_id`), dedupes on `(message_id, platform)`,
-   loads settings fresh, resolves them for the message's place,
-   and applies `decideEnqueue` (`who.replies`, plus the DM policy
+   `sender_id === bot_id`) and any other bot sender's messages
+   (`sender_is_bot`, Discord `author.bot` — item 1, 2026-12-03),
+   dedupes on `(message_id, platform)`, loads settings fresh,
+   resolves them for the message's place, and applies
+   `decideEnqueue` (`who.replies`, plus the DM policy
    `who.dms_from` against the owner id and the seen-in-guild set
-   kept in the queue DB's `meta` table). Skipped messages are
-   never queued.
+   kept in the queue DB's `meta` table). A bot's @ never counts as
+   addressed either (item 2): `mentioned` is only derived from a
+   human sender. Skipped messages are never queued.
 4. Accepted messages are inserted as `pending` and archived
    (JSONL, inbound) next to the DB.
 5. The wake hook sees the pending row and wakes the worker. The

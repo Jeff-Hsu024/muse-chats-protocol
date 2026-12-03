@@ -41,6 +41,10 @@
  * @property {string|null} sender_id
  * @property {string|null} sender_name
  * @property {string|null} sender_display_name
+ * @property {boolean} [sender_is_bot] — true when the sender is a bot
+ *   (Discord author.bot, also set on webhook authors). Bot senders
+ *   never enqueue (item 1) and their @ never counts as addressed
+ *   (item 2); defaults to false when absent.
  * @property {string} text
  * @property {boolean} mentioned — Twelve was mentioned / addressed
  * @property {ReplyTo|null} reply_to
@@ -103,6 +107,17 @@ export function isDm(msg) {
  */
 export function isMentioned(msg, botId) {
   if (!msg || typeof msg !== "object") return false;
+  // Item 2: a bot's @ never counts as addressed — not the flag, not a
+  // literal <@botId> in a bot's text. Bot senders are dropped at
+  // enqueue time; this guard keeps the rule true for any caller that
+  // reads a raw / hand-built message.
+  if (
+    msg.sender_is_bot === true ||
+    msg.author_is_bot === true ||
+    (msg.author != null && typeof msg.author === "object" && msg.author.bot === true)
+  ) {
+    return false;
+  }
   if (msg.mentioned === true || msg.mentioned_bot === true) return true;
   if (botId != null && typeof msg.text === "string") {
     const id = String(botId);
@@ -197,6 +212,10 @@ export function normalizeMessage(partial = {}) {
     sender_id: p.sender_id != null ? String(p.sender_id) : null,
     sender_name: p.sender_name ?? null,
     sender_display_name: p.sender_display_name ?? null,
+    sender_is_bot:
+      p.sender_is_bot === true ||
+      p.author_is_bot === true ||
+      (p.author != null && typeof p.author === "object" && p.author.bot === true),
     text: p.text ?? "",
     mentioned: p.mentioned ?? p.mentioned_bot ?? false,
     reply_to: replyTo

@@ -287,11 +287,28 @@ function chainForPlace(place) {
  *   DM + who.dms_from = anyone         -> any sender
  *
  * `record` fields used: is_dm (or kind === "dm"), mentioned_bot,
- * sender_id. `seenInGuild` is a boolean supplied by the Gateway.
- * Records without is_dm are treated as guild messages.
+ * sender_id, sender_is_bot (or author_is_bot / author.bot — a bot
+ * sender never enqueues, item 1). `seenInGuild` is a boolean supplied
+ * by the Gateway. Records without is_dm are treated as guild messages.
+ *
+ * Item 1+2 (2026-12-03, Chieh confirmed): bot senders never enqueue,
+ * and a bot's @ never counts as addressed — the when-addressed check
+ * below only ever sees human-authored records, because bot records
+ * are rejected up front.
  */
 export function decideEnqueue(record, settings, ownerId, seenInGuild) {
   if (!record || typeof record !== "object") return false;
+  // Item 1: drop bot senders (other agents' bots, webhook authors —
+  // Discord sets author.bot on both). Checked before every settings
+  // rule so no mode (conversational / when-addressed / any DM policy)
+  // can admit a bot message.
+  const senderIsBot =
+    record.sender_is_bot === true ||
+    record.author_is_bot === true ||
+    (record.author != null &&
+      typeof record.author === "object" &&
+      record.author.bot === true);
+  if (senderIsBot) return false;
   const s = settings && typeof settings === "object" ? settings : clone(DEFAULT_PLACE);
   const replies = getPath(s, "who.replies") || "conversational";
   if (replies === "off") return false;
