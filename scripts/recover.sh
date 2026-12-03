@@ -52,6 +52,22 @@ gateway_running() {
     echo "$found" > "$PID_FILE" 2>/dev/null || true
     return 0
   fi
+  # Also accept a Gateway started with a relative path (node
+  # gateway.mjs) from inside the gateway home: match by working
+  # directory + cmdline, which a stray matching command line from
+  # another directory cannot satisfy.
+  local p cmdline
+  for p in $(pgrep -f "gateway.mjs" 2>/dev/null || true); do
+    [ -d "/proc/$p" ] || continue
+    [ "$(readlink "/proc/$p/cwd" 2>/dev/null || true)" = "$HOME_DIR" ] || continue
+    cmdline="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+    case "$cmdline" in
+      *node*gateway.mjs*)
+        echo "$p" > "$PID_FILE" 2>/dev/null || true
+        return 0
+        ;;
+    esac
+  done
   return 1
 }
 

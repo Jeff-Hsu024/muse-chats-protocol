@@ -67,10 +67,29 @@ gateway_running() {
     echo "$found" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
     return 0
   fi
+  # Also accept a Gateway started with a relative path (node
+  # gateway.mjs) from inside the gateway home: match by working
+  # directory + cmdline, which a stray matching command line from
+  # another directory cannot satisfy.
+  local p cmdline
+  for p in $(pgrep -f "gateway.mjs" 2>/dev/null || true); do
+    [ -d "/proc/$p" ] || continue
+    [ "$(readlink "/proc/$p/cwd" 2>/dev/null || true)" = "$GATEWAY_HOME" ] || continue
+    cmdline="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
+    case "$cmdline" in
+      *node*gateway.mjs*)
+        echo "$p" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+        return 0
+        ;;
+    esac
+  done
   return 1
 }
 
-if ! gateway_running; then
+if gateway_running; then
+  # Observed alive: any earlier failed-start streak is over.
+  echo 0 > "$FAILURES" 2>/dev/null || true
+else
   if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
     log "gateway not running (dry run, not starting it)" '{}'
   else
