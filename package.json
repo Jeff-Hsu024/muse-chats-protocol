@@ -1,0 +1,1 @@
+{"description":"Twelve — platform-neutral personal agent core (Discord first, Telegram/Line/WeChat later). Node stdlib only.","name":"twelve","scripts":{"start":"node src/app/server.mjs","test":"for f in tests/test-*.mjs; do node \"$f\" || exit 1; done"},"type":"module","version":"0.1.0"}

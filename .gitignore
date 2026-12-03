@@ -1,0 +1,14 @@
+# Twelve — secrets and runtime state. Never commit these.
+bot_token.txt
+config.json
+queue.db
+queue.db-wal
+queue.db-shm
+archive/
+attachments/
+node_modules/
+*.log
+.env
+state.json
+state.json.migrated-*
+.DS_Store

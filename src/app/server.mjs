@@ -1,0 +1,929 @@
+#!/usr/bin/env node
+/**
+ * Twelve HTTP API server — the transport-agnostic composition root.
+ *
+ * Wires the platform-neutral core (queue, settings, transport
+ * registry) to the platform adapters and exposes the same HTTP API
+ * the live Discord Gateway exposes, under /<bridge_token>/:
+ *   GET  /pending   — claim pending queue records (900s lease)
+ *   GET  /status    — counts, identity, queue/settings state
+ *   GET  /settings  — resolved per-place settings
+ *   GET  /archive/<channel>?tail=N
+ *   POST /reply     — { in_reply_to, text, files? }
+ *   POST /send      — { channel_id, text, files?, platform? }
+ *   POST /ack       — { id }
+ *   POST /dm        — { user_id, platform? }
+ * Anything else (including a missing/wrong bridge token) is a
+ * uniform 404 — never 401, never a hint about which endpoint exists.
+ *
+ * Routing by platform: every queue record carries `platform`
+ * (default 'discord'). /reply routes through the registry by
+ * record.platform; /send and /dm route by the request's `platform`
+ * field (default 'discord'). A platform whose transport is not
+ * started (disabled in config, or connect() failed) answers 503.
+ *
+ * Ingress: each started transport's onMessage handler feeds
+ * enqueueMessage(), which applies the settings layer
+ * (decideEnqueue) and the seen-in-guild set kept in the queue DB's
+ * meta table, exactly like the live Gateway. Own messages from the
+ * bot itself are never queued (discord only: sender_id === bot_id).
+ *
+ * Queue access here uses TARGETED SQL via the queue.mjs helpers
+ * (claimPending / getRecordById / updateRecord / queueCounts /
+ * queueDbInfo) plus small targeted prepared statements for
+ * dedupe, lookup-by-message_id, claim reclaim and the sends gate.
+ * It never calls loadState()/saveState() and never loads the full
+ * table — the legacy full-table loadState still exists in the
+ * Discord Gateway path (src/transports/discord/gateway.mjs); see
+ * docs/architecture.md for the follow-up that extracts it.
+ *
+ * Config: config.json in TWELVE_HOME, else GATEWAY_HOME, else the
+ * current directory. Missing config.json -> exit 1 with a clear
+ * message; one is never created. DB path: config.db_path, else
+ * TWELVE_DB_PATH / GATEWAY_DB_PATH, else ./queue.db. Discord token:
+ * bot_token.txt next to config.json, else DISCORD_BOT_TOKEN; a
+ * missing token for an enabled discord transport logs a warning
+ * and the server continues without that transport — it never
+ * exits for it. The token value is never logged, printed, or
+ * returned.
+ *
+ * Importing this module starts nothing and opens no DB: the server
+ * starts only when run as the main module. Tests use the exported
+ * createServer() helper.
+ *
+ * Node stdlib only.
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  openDb,
+  closeDb,
+  loadQueueConfig,
+  compactQueue,
+  queueCounts,
+  queueDbInfo,
+  insertRecord,
+  claimPending,
+  getRecordById,
+  updateRecord,
+  rowToRecord,
+  getMeta,
+  setMeta,
+} from "../core/queue.mjs";
+import {
+  loadSettings,
+  resolveSettings,
+  decideEnqueue,
+  placeForRecord,
+  parsePlace,
+} from "../core/settings.mjs";
+import { createTransport, listTransports } from "../core/transport.mjs";
+import { normalizeMessage, safeIdEqual } from "../core/message.mjs";
+
+// Adapter imports register each platform in the core registry
+// (each adapter self-registers on load) and give us the factories.
+import { createDiscordTransport } from "../transports/discord/adapter.mjs";
+import { createTelegramTransport } from "../transports/telegram/adapter.mjs";
+import { createLineTransport } from "../transports/line/adapter.mjs";
+import { createWechatTransport } from "../transports/wechat/adapter.mjs";
+import { createMemoryTransport } from "../transports/memory/adapter.mjs";
+
+// Referenced so the imports are not dead code under linters; the
+// registry itself is what createTransport() consults.
+void createDiscordTransport;
+void createTelegramTransport;
+void createLineTransport;
+void createWechatTransport;
+void createMemoryTransport;
+
+export const CLAIM_LEASE_SECONDS = 900;
+export const SEND_GATE_WINDOW = 120;
+export const DEFAULT_BOT_ID = "1577877116727590912";
+export const DEFAULT_API_PORT = 29302;
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024;
+const SEEN_GUILD_SENDERS_CAP = 5000;
+
+const KNOWN_ENDPOINTS = new Set([
+  "pending",
+  "reply",
+  "send",
+  "ack",
+  "status",
+  "archive",
+  "dm",
+  "settings",
+]);
+
+// Platforms the server knows how to start, in start order. A
+// platform starts only when config.transports.<platform>.enabled
+// is true.
+const PLATFORMS = ["discord", "telegram", "line", "wechat", "memory"];
+
+function log(message) {
+  console.log(`[twelve ${new Date().toISOString()}] ${message}`);
+}
+
+/** Home dir: TWELVE_HOME, else GATEWAY_HOME, else the cwd. */
+export function resolveHome(explicit) {
+  if (explicit) return path.resolve(explicit);
+  return path.resolve(
+    process.env.TWELVE_HOME || process.env.GATEWAY_HOME || process.cwd(),
+  );
+}
+
+/**
+ * Load config.json from `home`. Throws a clear Error when the file
+ * is missing or unparseable — the caller (main) turns that into
+ * exit 1. A config file is never created here.
+ */
+export function loadConfigFile(home) {
+  const configPath = path.join(home, "config.json");
+  let raw;
+  try {
+    raw = fs.readFileSync(configPath, "utf-8");
+  } catch {
+    throw new Error(
+      `config.json not found at ${configPath} — copy config.example.json to config.json and fill in your values`,
+    );
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`config.json at ${configPath} is not valid JSON: ${err.message}`);
+  }
+}
+
+function stripBotPrefix(token) {
+  return String(token).replace(/^Bot\s+/i, "");
+}
+
+/**
+ * Discord bot token: bot_token.txt next to config.json, else the
+ * DISCORD_BOT_TOKEN env var. A leading "Bot " prefix is stripped
+ * on read and added back only in the REST Authorization header.
+ * Returns null when no token is configured.
+ */
+export function readBotToken(home) {
+  try {
+    const fromFile = fs.readFileSync(path.join(home, "bot_token.txt"), "utf-8").trim();
+    if (fromFile) return stripBotPrefix(fromFile);
+  } catch {
+    /* absent */
+  }
+  const fromEnv = (process.env.DISCORD_BOT_TOKEN || "").trim();
+  if (fromEnv) return stripBotPrefix(fromEnv);
+  return null;
+}
+
+function sendFingerprint(kind, channel, payload) {
+  const h = crypto.createHash("sha256");
+  h.update(kind, "utf-8");
+  h.update("\0");
+  h.update(String(channel), "utf-8");
+  h.update("\0");
+  h.update(payload, "utf-8");
+  return h.digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Seen-in-guild senders (meta table, like the live Gateway)
+// ---------------------------------------------------------------------------
+
+function getSeenGuildSenders(db) {
+  try {
+    const raw = getMeta(db, "seen_guild_senders");
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function addSeenGuildSender(db, senderId) {
+  const seen = getSeenGuildSenders(db);
+  seen.add(String(senderId));
+  setMeta(db, "seen_guild_senders", JSON.stringify([...seen].slice(-SEEN_GUILD_SENDERS_CAP)));
+  return seen;
+}
+
+// ---------------------------------------------------------------------------
+// Archive (JSONL per channel, next to the DB)
+// ---------------------------------------------------------------------------
+
+function archiveAppend(archiveDir, channel, entry) {
+  if (!channel) return;
+  try {
+    fs.mkdirSync(archiveDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(archiveDir, `${channel}.jsonl`),
+      JSON.stringify(entry) + "\n",
+      "utf-8",
+    );
+  } catch (err) {
+    log(`archive write failed: channel=${channel} error=${err.message}`);
+  }
+}
+
+function archiveReadTail(archiveDir, channel, limit) {
+  try {
+    const lines = fs
+      .readFileSync(path.join(archiveDir, `${channel}.jsonl`), "utf-8")
+      .split("\n")
+      .filter(Boolean);
+    const out = [];
+    for (const line of lines.slice(-limit)) {
+      try {
+        out.push(JSON.parse(line));
+      } catch {
+        /* skip bad line */
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Send files: resolve to paths inside the home dir only
+// ---------------------------------------------------------------------------
+
+function normalizeSendFiles(body) {
+  if (!body || typeof body !== "object") return [];
+  const raw = body.files ?? (body.file_path !== undefined ? [body.file_path] : []);
+  const list = Array.isArray(raw) ? raw : [raw];
+  return list
+    .map((f) => (typeof f === "string" ? f : (f?.path ?? f?.file_path ?? "")))
+    .filter((f) => f !== "");
+}
+
+function resolveLocalFile(home, p) {
+  if (typeof p !== "string" || p.trim() === "") {
+    return { ok: false, error: "file_path is required" };
+  }
+  const abs = path.isAbsolute(p) ? path.normalize(p) : path.normalize(path.join(home, p));
+  if (abs !== home && !abs.startsWith(home + path.sep)) {
+    return { ok: false, error: "file path outside home" };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    return { ok: false, error: "file not found" };
+  }
+  if (!stat.isFile()) return { ok: false, error: "file path is not a file" };
+  if (stat.size > MAX_SEND_FILE_BYTES) return { ok: false, error: "file exceeds 25 MB" };
+  return { ok: true, path: abs, name: path.basename(abs), size: stat.size };
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate-send gate (sends table, 120s window)
+// ---------------------------------------------------------------------------
+
+function gateReserve(db, fp, channel, recordId, retentionSecs) {
+  const now = Math.floor(Date.now() / 1000);
+  db.prepare("DELETE FROM sends WHERE at < ?").run(now - retentionSecs);
+  const hit = db.prepare("SELECT fp FROM sends WHERE fp = ?").get(fp);
+  if (hit) return false;
+  db.prepare("INSERT INTO sends(fp, channel_id, record_id, at) VALUES(?, ?, ?, ?)").run(
+    fp,
+    channel,
+    recordId ?? null,
+    now,
+  );
+  return true;
+}
+
+function gateRelease(db, fp) {
+  db.prepare("DELETE FROM sends WHERE fp = ?").run(fp);
+}
+
+// ---------------------------------------------------------------------------
+// Record lookup (targeted SQL; never a full-table load)
+// ---------------------------------------------------------------------------
+
+function findRecord(db, ref) {
+  if (ref === null || ref === undefined) return null;
+  // A short digit string may be a queue id; a long one is a snowflake
+  // message_id. Try the queue id first, then message_id.
+  if (typeof ref === "number" && Number.isInteger(ref)) {
+    const rec = getRecordById(db, ref);
+    if (rec) return rec;
+  }
+  if (typeof ref === "string" && /^\d+$/.test(ref) && ref.length <= 10) {
+    const rec = getRecordById(db, Number(ref));
+    if (rec) return rec;
+  }
+  const row = db.prepare("SELECT * FROM messages WHERE message_id = ?").get(String(ref));
+  return row ? rowToRecord(row) : null;
+}
+
+function reclaimExpiredClaims(db, now) {
+  const info = db
+    .prepare(
+      "UPDATE messages SET status = 'pending', claimed_at = NULL " +
+        "WHERE status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)",
+    )
+    .run(now - CLAIM_LEASE_SECONDS);
+  return info.changes;
+}
+
+// ---------------------------------------------------------------------------
+// Server factory
+// ---------------------------------------------------------------------------
+
+/**
+ * Build the server (but do not listen yet — the caller listens).
+ * Options: { home, config, db } — `db` and `config` may be injected
+ * by tests; otherwise they are loaded from `home`. Transports whose
+ * config.transports.<platform>.enabled is true are created and
+ * connected; a transport that fails to start logs a warning and is
+ * skipped, never aborting the server. Returns the context object.
+ */
+export async function createServer(options = {}) {
+  const home = resolveHome(options.home);
+  const config = options.config || loadConfigFile(home);
+  const bridgeToken = config.bridge_token || "";
+  const dbPath = config.db_path
+    ? path.resolve(home, config.db_path)
+    : path.resolve(process.env.TWELVE_DB_PATH || process.env.GATEWAY_DB_PATH || "./queue.db");
+  const db = options.db || openDb(dbPath);
+  const settingsPath = path.join(home, "settings.json");
+  const dbDir = path.dirname(path.resolve(dbPath));
+  const archiveDir = path.join(dbDir, "archive");
+  const attachmentsDir = path.join(dbDir, "attachments");
+  const ownerId = config.owner_user_id || null;
+  const botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
+  const queueConfig = loadQueueConfig(config);
+
+  // Startup compact (log what it deleted; never fatal).
+  try {
+    const c = compactQueue({ db, config, attachmentsDir, archiveDir });
+    if (c.deleted_messages || c.deleted_sends || c.deleted_files) {
+      log(
+        `startup compact: deleted_messages=${c.deleted_messages} deleted_sends=${c.deleted_sends} deleted_files=${c.deleted_files} vacuumed=${c.vacuumed}`,
+      );
+    }
+  } catch (err) {
+    log(`startup compact failed: ${err.message}`);
+  }
+
+  const transports = new Map();
+
+  // -- Ingress: canonical message -> queue, with settings gating. --
+  function enqueueMessage(canonical) {
+    const msg = normalizeMessage(canonical || {});
+    const platform = msg.platform || "discord";
+    // Never queue the bot's own messages (discord only).
+    if (platform === "discord" && botId && safeIdEqual(msg.sender_id, botId)) {
+      return null;
+    }
+    const messageId = msg.platform_message_id;
+    if (messageId) {
+      const dup = db
+        .prepare("SELECT * FROM messages WHERE message_id = ? AND platform = ?")
+        .get(messageId, platform);
+      if (dup) return rowToRecord(dup);
+    }
+    const record = {
+      ...msg,
+      guild_id: msg.server_id,
+      message_id: messageId,
+      mentioned_bot: msg.mentioned === true,
+      status: "pending",
+    };
+    // Settings enforcement, fresh from disk every time.
+    const loaded = loadSettings(settingsPath);
+    const resolved = resolveSettings(placeForRecord(record), loaded);
+    const seenSet = getSeenGuildSenders(db);
+    const seenInGuild = msg.sender_id != null && seenSet.has(String(msg.sender_id));
+    if (!decideEnqueue(record, resolved, ownerId, seenInGuild)) {
+      return null;
+    }
+    const inserted = insertRecord(db, record);
+    // Track the newest message id (snowflake compare, string-safe).
+    try {
+      const last = getMeta(db, "last_message_id");
+      if (messageId && (last === null || BigInt(messageId) > BigInt(last))) {
+        setMeta(db, "last_message_id", messageId);
+      }
+    } catch {
+      if (messageId) setMeta(db, "last_message_id", messageId);
+    }
+    if (!msg.is_dm && msg.sender_id) addSeenGuildSender(db, msg.sender_id);
+    archiveAppend(archiveDir, record.channel_id, {
+      ts: record.timestamp,
+      direction: "in",
+      channel_id: record.channel_id,
+      guild_id: record.guild_id,
+      platform,
+      is_dm: record.is_dm,
+      record_id: inserted.id,
+      message_id: record.message_id,
+      sender_id: record.sender_id,
+      sender_name: record.sender_name,
+      text: record.text,
+      mentioned_bot: record.mentioned_bot,
+      reply_to: record.reply_to,
+      attachments: record.attachments,
+    });
+    return inserted;
+  }
+
+  // -- Start enabled transports. --
+  const enabled = config.transports && typeof config.transports === "object" ? config.transports : {};
+  for (const platform of PLATFORMS) {
+    if (!enabled[platform]?.enabled) continue;
+    let transportConfig = { ...(enabled[platform] || {}) };
+    delete transportConfig.enabled;
+    if (platform === "discord") {
+      const token = readBotToken(home);
+      if (!token) {
+        log("discord transport enabled but no bot token found (bot_token.txt or DISCORD_BOT_TOKEN); continuing without discord");
+        continue;
+      }
+      transportConfig = { token, bot_id: botId, ...transportConfig };
+    }
+    let transport;
+    try {
+      transport = createTransport(platform, transportConfig);
+    } catch (err) {
+      log(`transport ${platform} could not be created: ${err.message}; continuing without it`);
+      continue;
+    }
+    transport.onMessage((msg) => {
+      try {
+        enqueueMessage(msg);
+      } catch (err) {
+        log(`enqueue failed (${platform}): ${err.message}`);
+      }
+    });
+    try {
+      await transport.connect();
+    } catch (err) {
+      log(`transport ${platform} failed to connect: ${err.message}; continuing without it`);
+      continue;
+    }
+    transports.set(platform, transport);
+    log(`transport ${platform} connected`);
+  }
+
+  // -- HTTP helpers. --
+  function sendJson(res, code, obj) {
+    const body = Buffer.from(JSON.stringify(obj), "utf-8");
+    res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length });
+    res.end(body);
+  }
+
+  function send404(req, res) {
+    const shape = (() => {
+      try {
+        const parts = new URL(req.url, "http://localhost").pathname.split("/").filter(Boolean);
+        return "/" + parts.map((p, i) => (i > 0 && KNOWN_ENDPOINTS.has(p) ? p : "<seg>")).join("/");
+      } catch {
+        return "/";
+      }
+    })();
+    log(`request rejected: method=${req.method} path=${shape}`);
+    const body = Buffer.from("not found", "utf-8");
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Content-Length": body.length });
+    res.end(body);
+  }
+
+  function readBodyJson(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_BODY_BYTES) reject(new Error("body too large"));
+        chunks.push(chunk);
+      });
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf-8");
+        if (!raw) return resolve({});
+        try {
+          resolve(JSON.parse(raw));
+        } catch {
+          reject(new Error("invalid json"));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  function routeRequest(req) {
+    if (!bridgeToken) return [null, null];
+    const url = new URL(req.url, "http://localhost");
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts.length !== 2 && parts.length !== 3) return [null, null];
+    const tokenBuf = Buffer.from(parts[0]);
+    const wantBuf = Buffer.from(bridgeToken);
+    if (tokenBuf.length !== wantBuf.length || !crypto.timingSafeEqual(tokenBuf, wantBuf)) {
+      return [null, null];
+    }
+    if (parts.length === 3) {
+      if (parts[1] === "archive") return ["archive", parts[2]];
+      if (parts[1] === "settings") {
+        try {
+          return ["settings", decodeURIComponent(parts[2])];
+        } catch {
+          return ["settings", parts[2]];
+        }
+      }
+      return [null, null];
+    }
+    if (!KNOWN_ENDPOINTS.has(parts[1])) return [null, null];
+    return [parts[1], null];
+  }
+
+  /**
+   * Send text through one transport, with the duplicate-send gate.
+   * Returns [httpCode, payload]. The gate entry is released when
+   * the send fails, so a retry is not blocked.
+   */
+  async function sendThrough(platform, channelId, text, opts = {}) {
+    const transport = transports.get(platform);
+    if (!transport) {
+      return [503, { ok: false, error: `transport not connected: ${platform}` }];
+    }
+    const files = opts.files || [];
+    const fp = sendFingerprint(
+      "msg",
+      channelId,
+      JSON.stringify({
+        text: text || "",
+        reply_to: opts.replyToMessageId != null ? String(opts.replyToMessageId) : null,
+        files: files.map((f) => ({ name: path.basename(f), size: fs.statSync(f).size })),
+      }),
+    );
+    if (!gateReserve(db, fp, channelId, opts.recordId ?? null, queueConfig.sends_retention_secs)) {
+      log(`duplicate send blocked: channel=${channelId}`);
+      return [409, { ok: false, error: "duplicate send blocked" }];
+    }
+    let sentId = null;
+    try {
+      if (opts.replyToMessageId != null && opts.record) {
+        sentId = await transport.reply(opts.record, text, { files });
+      } else {
+        sentId = await transport.send(
+          { channel_id: channelId },
+          text,
+          { files, ...(opts.replyToMessageId != null ? { reply_to_message_id: opts.replyToMessageId } : {}) },
+        );
+      }
+    } catch (err) {
+      gateRelease(db, fp);
+      log(`send failed: platform=${platform} channel=${channelId} error=${err.message}`);
+      return [502, { ok: false, error: err.message || "send failed" }];
+    }
+    archiveAppend(archiveDir, channelId, {
+      ts: new Date().toISOString(),
+      direction: "out",
+      channel_id: channelId,
+      platform,
+      record_id: opts.recordId ?? null,
+      message_id: sentId,
+      sender_id: botId,
+      text,
+      mentioned_bot: false,
+      reply_to: opts.replyToMessageId ? { message_id: String(opts.replyToMessageId) } : null,
+    });
+    return [200, { ok: true, platform, message_id: sentId, message_ids: [sentId] }];
+  }
+
+  async function handleRequest(req, res) {
+    const url = new URL(req.url, "http://localhost");
+    const [endpoint, arg] = routeRequest(req);
+    if (endpoint === null) {
+      send404(req, res);
+      return;
+    }
+
+    if (req.method === "GET" && endpoint === "status") {
+      const counts = queueCounts(db);
+      const loaded = loadSettings(settingsPath);
+      const gatewayConnected = [...transports.values()].some((t) => {
+        try {
+          return t.isConnected();
+        } catch {
+          return false;
+        }
+      });
+      const discord = transports.get("discord");
+      sendJson(res, 200, {
+        bound: Boolean(config.guild_id && config.channel_id),
+        guild_id: config.guild_id || null,
+        channel_id: config.channel_id || null,
+        bot_id: getMeta(db, "bot_id") || botId,
+        bot_username: getMeta(db, "bot_username"),
+        discord_active: discord ? discord.isConnected() : false,
+        gateway_connected: gatewayConnected,
+        gateway_fatal: false,
+        token_present: readBotToken(home) !== null,
+        queue_total: counts.total,
+        queue_pending: counts.pending,
+        queue_processing: counts.processing,
+        queue_dm_total: counts.dm_total,
+        queue_dm_pending: counts.dm_pending,
+        queue_guild_pending: counts.guild_pending,
+        settings_loaded: loaded.loaded,
+        queue_db: queueDbInfo(db),
+        queue_config: queueConfig,
+        last_message_id: getMeta(db, "last_message_id"),
+      });
+      return;
+    }
+
+    if (req.method === "GET" && endpoint === "settings") {
+      const loaded = loadSettings(settingsPath);
+      const placeParam = url.searchParams.get("place") ?? (arg ?? null);
+      if (placeParam === null) {
+        const server = {};
+        const channel = {};
+        for (const key of Object.keys(loaded.places || {})) {
+          if (key.startsWith("server:")) server[key] = resolveSettings(key, loaded);
+          if (key.startsWith("channel:")) channel[key] = resolveSettings(key, loaded);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          loaded: loaded.loaded,
+          defaults: resolveSettings("defaults", loaded),
+          dms: resolveSettings("dms", loaded),
+          server,
+          channel,
+        });
+        return;
+      }
+      if (!parsePlace(placeParam)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: "place must be defaults, dms, server:<guild_id> or channel:<guild_id>:<channel_id>",
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        loaded: loaded.loaded,
+        place: placeParam,
+        settings: resolveSettings(placeParam, loaded),
+      });
+      return;
+    }
+
+    if (req.method === "GET" && endpoint === "archive") {
+      if (!arg || arg.includes("/") || arg.includes("\\") || arg.includes("..")) {
+        send404(req, res);
+        return;
+      }
+      const tail = Math.max(1, Math.min(Number(url.searchParams.get("tail") || 200) || 200, 5000));
+      sendJson(res, 200, archiveReadTail(archiveDir, arg, tail));
+      return;
+    }
+
+    if (req.method === "GET" && endpoint === "pending") {
+      let limit = null;
+      if (url.searchParams.has("limit")) {
+        limit = Number(url.searchParams.get("limit"));
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+          sendJson(res, 400, { ok: false, error: "limit must be between 1 and 1000" });
+          return;
+        }
+      }
+      let dmFilter = null;
+      if (url.searchParams.has("is_dm")) {
+        const raw = url.searchParams.get("is_dm");
+        if (raw === "1") dmFilter = true;
+        else if (raw === "0") dmFilter = false;
+        else {
+          sendJson(res, 400, { ok: false, error: "is_dm must be 0 or 1" });
+          return;
+        }
+      }
+      let platformFilter = null;
+      if (url.searchParams.has("platform")) {
+        platformFilter = url.searchParams.get("platform");
+        if (!listTransports().includes(platformFilter)) {
+          sendJson(res, 400, { ok: false, error: `unknown platform: ${platformFilter}` });
+          return;
+        }
+      }
+      const channelFilter = url.searchParams.has("channel_id")
+        ? url.searchParams.get("channel_id")
+        : null;
+      const now = Math.floor(Date.now() / 1000);
+      // Reclaim expired 900s leases first, then claim pending —
+      // both targeted SQL, never a full-table load.
+      reclaimExpiredClaims(db, now);
+      const claimed = claimPending(db, {
+        limit: limit ?? 1000,
+        channel_id: channelFilter,
+        is_dm: dmFilter,
+        platform: platformFilter,
+      });
+      sendJson(res, 200, claimed);
+      return;
+    }
+
+    if (req.method === "POST" && endpoint === "dm") {
+      let body;
+      try {
+        body = await readBodyJson(req);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "invalid json" });
+        return;
+      }
+      if (body.user_id === undefined || body.user_id === null || String(body.user_id) === "") {
+        sendJson(res, 400, { ok: false, error: "user_id is required" });
+        return;
+      }
+      const platform = body.platform || "discord";
+      const transport = transports.get(platform);
+      if (!transport) {
+        sendJson(res, 503, { ok: false, error: `transport not connected: ${platform}` });
+        return;
+      }
+      try {
+        const channelId = await transport.openDm(String(body.user_id));
+        sendJson(res, 200, { ok: true, platform, channel_id: channelId });
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: err.message || "openDm failed" });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && ["reply", "send", "ack"].includes(endpoint)) {
+      let body;
+      try {
+        body = await readBodyJson(req);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "invalid json" });
+        return;
+      }
+      if (endpoint === "ack") {
+        if (body.id === undefined || body.id === null) {
+          sendJson(res, 400, { ok: false, error: "id is required" });
+          return;
+        }
+        const rec = findRecord(db, body.id);
+        if (!rec) {
+          sendJson(res, 404, { ok: false, error: "message not found" });
+          return;
+        }
+        const now = Math.floor(Date.now() / 1000);
+        updateRecord(db, { ...rec, status: "acked", acked_at: now, updated_at: now });
+        sendJson(res, 200, { ok: true, id: rec.id });
+        return;
+      }
+      if (endpoint === "send") {
+        const filePaths = normalizeSendFiles(body);
+        const files = [];
+        for (const fp of filePaths) {
+          const resolved = resolveLocalFile(home, fp);
+          if (!resolved.ok) {
+            sendJson(res, 400, { ok: false, error: resolved.error });
+            return;
+          }
+          files.push(resolved.path);
+        }
+        if ((typeof body.text !== "string" || !body.text) && files.length === 0) {
+          sendJson(res, 400, { ok: false, error: "channel_id and text are required" });
+          return;
+        }
+        const channel = String(body.channel_id || config.channel_id || "");
+        if (!channel) {
+          sendJson(res, 400, { ok: false, error: "channel_id and text are required" });
+          return;
+        }
+        const platform = body.platform || "discord";
+        const [code, payload] = await sendThrough(platform, channel, body.text || "", { files });
+        sendJson(res, code, code === 200 ? { ...payload, channel_id: channel } : payload);
+        return;
+      }
+      // reply
+      const replyFiles = normalizeSendFiles(body);
+      const files = [];
+      for (const fp of replyFiles) {
+        const resolved = resolveLocalFile(home, fp);
+        if (!resolved.ok) {
+          sendJson(res, 400, { ok: false, error: resolved.error });
+          return;
+        }
+        files.push(resolved.path);
+      }
+      if (body.in_reply_to === undefined || body.in_reply_to === null || (!body.text && files.length === 0)) {
+        sendJson(res, 400, { ok: false, error: "in_reply_to and text are required" });
+        return;
+      }
+      const rec = findRecord(db, body.in_reply_to);
+      if (!rec) {
+        sendJson(res, 404, { ok: false, error: "message not found" });
+        return;
+      }
+      const platform = rec.platform || "discord";
+      const [code, payload] = await sendThrough(platform, rec.channel_id, body.text || "", {
+        files,
+        record: rec,
+        recordId: rec.id,
+        replyToMessageId: rec.message_id ?? rec.platform_message_id ?? null,
+      });
+      if (code !== 200) {
+        sendJson(res, code, payload);
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      updateRecord(db, {
+        ...rec,
+        status: "replied",
+        replied_at: now,
+        updated_at: now,
+        reply_text: body.text || "",
+      });
+      sendJson(res, 200, { ok: true, id: rec.id, ...payload });
+      return;
+    }
+
+    send404(req, res);
+  }
+
+  const httpServer = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      log(`http handler error: ${err.message}`);
+      try {
+        sendJson(res, 500, { ok: false, error: "internal error" });
+      } catch {
+        /* socket gone */
+      }
+    });
+  });
+
+  function close() {
+    for (const t of transports.values()) {
+      try {
+        t.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      httpServer.close();
+    } catch {
+      /* ignore */
+    }
+    closeDb(db);
+  }
+
+  return {
+    httpServer,
+    server: httpServer,
+    transports,
+    db,
+    config,
+    home,
+    dbPath,
+    settingsPath,
+    archiveDir,
+    enqueueMessage,
+    close,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// main(): only when run directly
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const home = resolveHome();
+  let config;
+  try {
+    config = loadConfigFile(home);
+  } catch (err) {
+    console.error(`twelve: ${err.message}`);
+    process.exit(1);
+  }
+  if (!config.bridge_token) {
+    console.error("twelve: config.json missing bridge_token; cannot start API");
+    process.exit(1);
+  }
+  const ctx = await createServer({ home, config });
+  const port = Number(config.api_port || DEFAULT_API_PORT);
+  ctx.httpServer.listen(port, "0.0.0.0", () => {
+    log(`HTTP API listening on 0.0.0.0:${port} (home=${home})`);
+  });
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((err) => {
+    console.error(`twelve: ${err.message}`);
+    process.exit(1);
+  });
+}

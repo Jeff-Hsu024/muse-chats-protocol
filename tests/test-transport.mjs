@@ -1,0 +1,482 @@
+/**
+ * Transport tests for Twelve — Node stdlib only (node:test).
+ *
+ * Covers: Discord MESSAGE_CREATE -> canonical mapping, canonical ->
+ * Discord send payload, Discord send/reply/openDm over a mock fetch,
+ * the memory transport round-trip, Telegram/LINE/WeChat sample
+ * mappings, stub not-implemented errors, and — when the core
+ * transport registry (src/core/transport.mjs) exists — registry
+ * create/list. The registry is built by a parallel workstream; if
+ * its file does not exist yet, the registry checks are SKIPPED
+ * (printed, not failed) and the factories are tested directly.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { access } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+  createDiscordTransport,
+  mapDiscordMessageToCanonical,
+  mapCanonicalToDiscordSend,
+  buildReplyPayload,
+} from "../src/transports/discord/adapter.mjs";
+import {
+  createTelegramTransport,
+  mapTelegramMessageToCanonical,
+} from "../src/transports/telegram/adapter.mjs";
+import {
+  createLineTransport,
+  mapLineEventToCanonical,
+} from "../src/transports/line/adapter.mjs";
+import {
+  createWechatTransport,
+  mapWechatMessageToCanonical,
+} from "../src/transports/wechat/adapter.mjs";
+import { createMemoryTransport } from "../src/transports/memory/adapter.mjs";
+
+const BOT_ID = "1577877116727590912"; // Twelve (string snowflake, never Number())
+
+function guildMessage(overrides = {}) {
+  return {
+    id: "1577907410948071536",
+    channel_id: "1354053893012848694",
+    guild_id: "1354053893012848691",
+    author: {
+      id: "607091249920475157",
+      username: "jokernov",
+      global_name: "Joker",
+    },
+    content: "hello Twelve",
+    mentions: [],
+    referenced_message: null,
+    attachments: [],
+    timestamp: "2026-12-03T05:00:00.000Z",
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------- Discord mapping
+
+test("discord: guild message -> canonical", () => {
+  const c = mapDiscordMessageToCanonical(guildMessage(), BOT_ID);
+  assert.equal(c.platform, "discord");
+  assert.equal(c.platform_message_id, "1577907410948071536");
+  assert.equal(typeof c.platform_message_id, "string");
+  assert.equal(c.channel_id, "1354053893012848694");
+  assert.equal(c.server_id, "1354053893012848691");
+  assert.equal(c.is_dm, false);
+  assert.equal(c.sender_id, "607091249920475157");
+  assert.equal(typeof c.sender_id, "string");
+  assert.equal(c.sender_name, "jokernov");
+  assert.equal(c.sender_display_name, "Joker");
+  assert.equal(c.text, "hello Twelve");
+  assert.equal(c.mentioned, false);
+  assert.equal(c.reply_to, null);
+  assert.deepEqual(c.attachments, []);
+  assert.equal(c.timestamp, "2026-12-03T05:00:00.000Z");
+});
+
+test("discord: DM message (guild_id null) -> canonical is_dm", () => {
+  const c = mapDiscordMessageToCanonical(
+    guildMessage({ guild_id: null, channel_id: "1577875344449605793" }),
+    BOT_ID,
+  );
+  assert.equal(c.is_dm, true);
+  assert.equal(c.server_id, null);
+  assert.equal(c.channel_id, "1577875344449605793");
+});
+
+test("discord: mentioned via <@botId> and <@!botId>", () => {
+  const plain = mapDiscordMessageToCanonical(
+    guildMessage({ content: `hey <@${BOT_ID}> seen?` }),
+    BOT_ID,
+  );
+  assert.equal(plain.mentioned, true);
+  const nick = mapDiscordMessageToCanonical(
+    guildMessage({ content: `hey <@!${BOT_ID}> seen?` }),
+    BOT_ID,
+  );
+  assert.equal(nick.mentioned, true);
+  const other = mapDiscordMessageToCanonical(
+    guildMessage({ content: "hey <@123> seen?" }),
+    BOT_ID,
+  );
+  assert.equal(other.mentioned, false);
+});
+
+test("discord: mentioned via reply to a bot message", () => {
+  const c = mapDiscordMessageToCanonical(
+    guildMessage({
+      content: "saw it?",
+      referenced_message: {
+        id: "1577885684600143995",
+        author: { id: BOT_ID, username: "Twelve" },
+        content: "嗨，我是 Twelve",
+      },
+    }),
+    BOT_ID,
+  );
+  assert.equal(c.mentioned, true);
+  assert.deepEqual(c.reply_to, {
+    message_id: "1577885684600143995",
+    sender_id: BOT_ID,
+    sender_name: "Twelve",
+    text: "嗨，我是 Twelve",
+  });
+});
+
+test("discord: attachment mapping", () => {
+  const c = mapDiscordMessageToCanonical(
+    guildMessage({
+      attachments: [
+        {
+          id: "111",
+          filename: "cat.png",
+          content_type: "image/png",
+          size: 1234,
+          url: "https://cdn.discordapp.com/attachments/111/cat.png",
+        },
+      ],
+    }),
+    BOT_ID,
+  );
+  assert.deepEqual(c.attachments, [
+    {
+      id: "111",
+      filename: "cat.png",
+      content_type: "image/png",
+      size: 1234,
+      url: "https://cdn.discordapp.com/attachments/111/cat.png",
+      local_path: null,
+      downloaded: false,
+    },
+  ]);
+});
+
+// ------------------------------------------------------- Discord send payload
+
+test("discord: canonical -> send payload shape", () => {
+  const canonical = mapDiscordMessageToCanonical(guildMessage(), BOT_ID);
+  const payload = mapCanonicalToDiscordSend(canonical, "got it");
+  assert.deepEqual(payload, {
+    channel_id: "1354053893012848694",
+    content: "got it",
+    message_reference: { message_id: "1577907410948071536" },
+  });
+  // buildReplyPayload without a reply target sends a plain message.
+  const plain = buildReplyPayload(canonical, "hi", {
+    reply_to_message_id: null,
+  });
+  assert.equal(plain.message_reference, null);
+  assert.equal(plain.channel_id, "1354053893012848694");
+});
+
+// ------------------------------------------------------------ Discord transport
+
+function mockFetchFactory() {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.endsWith("/users/@me")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: BOT_ID, username: "Twelve", bot: true }),
+        text: async () => "",
+      };
+    }
+    if (url.endsWith("/users/@me/channels")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "999000111222333444" }),
+        text: async () => "",
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ id: "555000111222333444" }),
+      text: async () => "",
+    };
+  };
+  return { fetchImpl, calls };
+}
+
+test("discord: connect verifies identity, send/reply/openDm use REST", async () => {
+  const { fetchImpl, calls } = mockFetchFactory();
+  const t = createDiscordTransport({
+    token: "fake-token",
+    bot_id: BOT_ID,
+    fetch: fetchImpl,
+  });
+  assert.equal(t.platform, "discord");
+  assert.equal(t.isConnected(), false);
+  await t.connect();
+  assert.equal(t.isConnected(), true);
+  assert.equal(calls[0].url, "https://discord.com/api/v10/users/@me");
+  assert.equal(calls[0].init.headers.Authorization, "Bot fake-token");
+
+  const id = await t.send({ channel_id: "1354053893012848694" }, "hello");
+  assert.equal(id, "555000111222333444");
+  const sendCall = calls.at(-1);
+  assert.equal(
+    sendCall.url,
+    "https://discord.com/api/v10/channels/1354053893012848694/messages",
+  );
+  assert.deepEqual(JSON.parse(sendCall.init.body), { content: "hello" });
+
+  const canonical = mapDiscordMessageToCanonical(guildMessage(), BOT_ID);
+  await t.reply(canonical, "replying");
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), {
+    content: "replying",
+    message_reference: { message_id: "1577907410948071536" },
+  });
+
+  const dm = await t.openDm("607091249920475157");
+  assert.equal(dm, "999000111222333444");
+  assert.equal(typeof dm, "string");
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), {
+    recipient_id: "607091249920475157",
+  });
+
+  t.disconnect();
+  assert.equal(t.isConnected(), false);
+});
+
+test("discord: send splits text >1900 chars (code-point safe)", async () => {
+  const { fetchImpl, calls } = mockFetchFactory();
+  const t = createDiscordTransport({
+    token: "fake-token",
+    bot_id: BOT_ID,
+    fetch: fetchImpl,
+  });
+  const long = "🐱".repeat(2000) + "x".repeat(2000); // 4000 code points
+  await t.send({ channel_id: "1" }, long);
+  const bodies = calls.map((c) => JSON.parse(c.init.body).content);
+  assert.equal(bodies.length, 3);
+  assert.equal([...bodies[0]].length, 1900);
+  assert.equal([...bodies[1]].length, 1900);
+  assert.equal([...bodies[2]].length, 200);
+  assert.equal(bodies.join(""), long);
+});
+
+test("discord: connect throws without a token", async () => {
+  const t = createDiscordTransport({ bot_id: BOT_ID });
+  await assert.rejects(() => t.connect(), /token missing/);
+});
+
+test("discord: deliverCanonical calls the onMessage handler", () => {
+  const t = createDiscordTransport({ token: "x", bot_id: BOT_ID });
+  const seen = [];
+  t.onMessage((msg) => seen.push(msg));
+  const canonical = mapDiscordMessageToCanonical(guildMessage(), BOT_ID);
+  t.deliverCanonical(canonical);
+  assert.deepEqual(seen, [canonical]);
+});
+
+// ------------------------------------------------------------------- Registry
+
+test("registry: create/list when src/core/transport.mjs exists, else SKIP", async (t) => {
+  const registryPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "src",
+    "core",
+    "transport.mjs",
+  );
+  let exists = true;
+  try {
+    await access(registryPath);
+  } catch {
+    exists = false;
+  }
+  if (!exists) {
+    console.log(
+      "SKIP registry checks: src/core/transport.mjs does not exist yet (parallel workstream); factories tested directly",
+    );
+    t.skip("registry not present yet");
+    return;
+  }
+  const registry = await import("../src/core/transport.mjs");
+  assert.equal(typeof registry.createTransport, "function");
+  assert.equal(typeof registry.listTransports, "function");
+  const platforms = registry.listTransports();
+  for (const p of ["discord", "telegram", "line", "wechat", "memory"]) {
+    assert.ok(
+      platforms.includes(p),
+      `registry should list ${p}, got ${platforms}`,
+    );
+  }
+  const mem = registry.createTransport("memory", {});
+  assert.equal(mem.platform, "memory");
+  const disc = registry.createTransport("discord", {
+    token: "fake-token",
+    fetch: mockFetchFactory().fetchImpl,
+  });
+  assert.equal(disc.platform, "discord");
+});
+
+// ------------------------------------------------------------- Memory transport
+
+test("memory: round-trip (connect, inject, send, reply, openDm)", async () => {
+  const t = createMemoryTransport();
+  assert.equal(t.platform, "memory");
+  assert.equal(t.isConnected(), false);
+  await t.connect();
+  assert.equal(t.isConnected(), true);
+
+  const seen = [];
+  t.onMessage((msg) => seen.push(msg));
+  const canonical = {
+    platform: "memory",
+    platform_message_id: "m1",
+    channel_id: "chan-1",
+    server_id: null,
+    is_dm: true,
+    sender_id: "u1",
+    sender_name: "tester",
+    sender_display_name: null,
+    text: "ping",
+    mentioned: true,
+    reply_to: null,
+    attachments: [],
+    timestamp: null,
+  };
+  assert.equal(t.injectMessage(canonical), canonical);
+  assert.deepEqual(seen, [canonical]);
+
+  const id = await t.send({ channel_id: "chan-1" }, "pong");
+  assert.equal(typeof id, "string");
+  assert.equal(t.outbox.length, 1);
+  assert.equal(t.outbox[0].text, "pong");
+  assert.deepEqual(t.outbox[0].destination, { channel_id: "chan-1" });
+
+  await t.reply(canonical, "reply-pong");
+  assert.equal(t.outbox.length, 2);
+  assert.deepEqual(t.outbox[1].destination, { channel_id: "chan-1" });
+  assert.equal(t.outbox[1].opts.reply_to_message_id, "m1");
+
+  assert.equal(await t.openDm("u9"), "dm:u9");
+
+  t.clearOutbox();
+  assert.equal(t.outbox.length, 0);
+  t.disconnect();
+  assert.equal(t.isConnected(), false);
+});
+
+// ------------------------------------------------- Telegram / LINE / WeChat
+
+test("telegram: sample message -> canonical", () => {
+  const c = mapTelegramMessageToCanonical(
+    {
+      message_id: 42,
+      chat: { id: -100123, type: "supergroup", title: "group" },
+      from: { id: 777, username: "jokernov", first_name: "Chieh" },
+      text: "hi @TwelveBot",
+      date: 1764762000,
+      reply_to_message: null,
+    },
+    "TwelveBot",
+  );
+  assert.equal(c.platform, "telegram");
+  assert.equal(c.platform_message_id, "42");
+  assert.equal(c.channel_id, "-100123");
+  assert.equal(c.server_id, "-100123");
+  assert.equal(c.is_dm, false);
+  assert.equal(c.sender_id, "777");
+  assert.equal(c.sender_name, "jokernov");
+  assert.equal(c.mentioned, true);
+  assert.equal(c.timestamp, new Date(1764762000 * 1000).toISOString());
+
+  const dm = mapTelegramMessageToCanonical(
+    {
+      message_id: 43,
+      chat: { id: 777, type: "private" },
+      from: { id: 777, username: "jokernov", first_name: "Chieh" },
+      text: "hello",
+      date: 1764762000,
+    },
+    "TwelveBot",
+  );
+  assert.equal(dm.is_dm, true);
+  assert.equal(dm.server_id, null);
+  assert.equal(dm.mentioned, false);
+});
+
+test("line: sample event -> canonical", () => {
+  const c = mapLineEventToCanonical({
+    type: "message",
+    replyToken: "reply-token",
+    source: { type: "group", userId: "U123", groupId: "G456" },
+    message: { type: "text", id: "msg-1", text: "hello @bot" },
+    timestamp: 1764762000000,
+  });
+  assert.equal(c.platform, "line");
+  assert.equal(c.platform_message_id, "msg-1");
+  assert.equal(c.channel_id, "G456");
+  assert.equal(c.server_id, "G456");
+  assert.equal(c.is_dm, false);
+  assert.equal(c.sender_id, "U123");
+  assert.equal(c.text, "hello @bot");
+  assert.equal(c.mentioned, true);
+
+  const dm = mapLineEventToCanonical({
+    type: "message",
+    replyToken: "rt",
+    source: { type: "user", userId: "U123" },
+    message: { type: "text", id: "msg-2", text: "hi" },
+    timestamp: 1764762000000,
+  });
+  assert.equal(dm.is_dm, true);
+  assert.equal(dm.server_id, null);
+  assert.equal(dm.channel_id, "U123");
+  assert.equal(dm.mentioned, true); // 1:1 chat counts as mentioned
+});
+
+test("wechat: sample message -> canonical", () => {
+  const c = mapWechatMessageToCanonical({
+    MsgType: "text",
+    FromUserName: "openid-abc",
+    ToUserName: "official-account",
+    Content: "你好",
+    CreateTime: 1764762000,
+    MsgId: 987654321,
+  });
+  assert.equal(c.platform, "wechat");
+  assert.equal(c.platform_message_id, "987654321");
+  assert.equal(c.channel_id, "openid-abc");
+  assert.equal(c.server_id, null);
+  assert.equal(c.is_dm, true);
+  assert.equal(c.sender_id, "openid-abc");
+  assert.equal(c.text, "你好");
+  assert.equal(c.mentioned, true);
+  assert.equal(c.timestamp, new Date(1764762000 * 1000).toISOString());
+});
+
+test("stubs: telegram/line/wechat throw not-implemented on connect/send", async () => {
+  for (const create of [
+    createTelegramTransport,
+    createLineTransport,
+    createWechatTransport,
+  ]) {
+    const t = create({});
+    assert.equal(t.isConnected(), false);
+    await assert.rejects(() => t.connect(), /not implemented/i);
+    await assert.rejects(() => t.send({ channel_id: "1" }, "hi"), /not implemented/i);
+    await assert.rejects(
+      () => t.reply({ channel_id: "1", platform_message_id: "1" }, "hi"),
+      /not implemented/i,
+    );
+    await assert.rejects(() => t.openDm("u1"), /not implemented/i);
+    // onMessage / disconnect still work as stubs.
+    let called = false;
+    t.onMessage(() => {
+      called = true;
+    });
+    t.disconnect();
+    assert.equal(called, false);
+  }
+});

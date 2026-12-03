@@ -1,0 +1,345 @@
+import { readFileSync, statSync } from "node:fs";
+import path from "node:path";
+
+/**
+ * Discord transport adapter for Twelve.
+ *
+ * Implements the shared transport interface:
+ *   { platform, connect(), disconnect(), send(destination, text, opts),
+ *     reply(message, text, opts), openDm(userId), onMessage(handler),
+ *     isConnected() }
+ *
+ * Ingress is NOT owned here: message intake comes from the Discord
+ * Gateway WebSocket in ./gateway.mjs (MESSAGE_CREATE -> queue). This
+ * adapter owns the REST side (identity check, sending, opening DMs)
+ * and the raw-Discord <-> canonical-Message mapping. The gateway wires
+ * its ingress into this adapter later via deliverCanonical().
+ *
+ * Canonical Message shape (see task contract):
+ *   { platform, platform_message_id, channel_id, server_id, is_dm,
+ *     sender_id, sender_name, sender_display_name, text, mentioned,
+ *     reply_to, attachments, timestamp }
+ * All ids are STRINGS — Discord snowflakes exceed the JS safe integer,
+ * so never Number() them.
+ *
+ * config: { token, bot_id, api_base?, fetch? }
+ *   token    Bot token WITHOUT the "Bot " prefix (added at send time).
+ *   bot_id   Bot user id string (for the mention check); filled in from
+ *            GET /users/@me on connect() when not supplied.
+ *   api_base Default https://discord.com/api/v10
+ *   fetch    Optional fetch implementation override (used by tests).
+ */
+
+// Registration with the shared core registry (src/core/transport.mjs).
+// The registry is built by a parallel workstream and may not exist yet;
+// a static import would break this module when it is absent, so the
+// registration is a best-effort dynamic import of the exact specifier
+// the contract names ('../../core/transport.mjs'). When the registry
+// exists this module registers itself at load; when it does not, the
+// adapter still works standalone via its factory export.
+try {
+  const { registerTransport } = await import("../../core/transport.mjs");
+  registerTransport("discord", createDiscordTransport);
+} catch {
+  // Registry not present yet — adapter remains usable directly.
+}
+
+export const DISCORD_API_BASE = "https://discord.com/api/v10";
+export const MAX_CHUNK_CHARS = 1900;
+export const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024; // 25 MB, same cap as gateway.mjs
+
+/** Code-point-safe split, same rule as live (gateway.mjs splitText). */
+export function splitText(text, maxChars = MAX_CHUNK_CHARS) {
+  const chars = Array.from(text ?? "");
+  if (chars.length === 0) return [""];
+  const chunks = [];
+  for (let i = 0; i < chars.length; i += maxChars) {
+    chunks.push(chars.slice(i, i + maxChars).join(""));
+  }
+  return chunks;
+}
+
+/**
+ * Map a raw Discord MESSAGE_CREATE object to a canonical Message.
+ * @param {object} msg Raw Discord message (gateway event `d`).
+ * @param {string|number} botId Bot user id, for the mention check.
+ */
+export function mapDiscordMessageToCanonical(msg, botId) {
+  const botIdStr = botId == null ? null : String(botId);
+  const author = msg.author ?? {};
+  const content = msg.content ?? "";
+  const referenced = msg.referenced_message ?? null;
+
+  // Mentioned if the content pings the bot (<@id> / <@!id>), if the
+  // mentions array lists the bot, or if this message replies to one
+  // of the bot's own messages.
+  let mentioned = false;
+  if (botIdStr) {
+    if (
+      content.includes(`<@${botIdStr}>`) ||
+      content.includes(`<@!${botIdStr}>`)
+    ) {
+      mentioned = true;
+    }
+    if (Array.isArray(msg.mentions)) {
+      if (msg.mentions.some((m) => String(m.id) === botIdStr)) mentioned = true;
+    }
+    if (referenced?.author && String(referenced.author.id) === botIdStr) {
+      mentioned = true;
+    }
+  }
+
+  return {
+    platform: "discord",
+    platform_message_id: String(msg.id),
+    channel_id: String(msg.channel_id),
+    server_id: msg.guild_id == null ? null : String(msg.guild_id),
+    is_dm: msg.guild_id == null,
+    sender_id: String(author.id),
+    sender_name: author.username ?? null,
+    sender_display_name:
+      author.global_name ?? author.display_name ?? author.username ?? null,
+    text: content,
+    mentioned,
+    reply_to: referenced
+      ? {
+          message_id: String(referenced.id),
+          sender_id: String(referenced.author?.id),
+          sender_name: referenced.author?.username ?? null,
+          text: referenced.content ?? "",
+        }
+      : null,
+    attachments: (msg.attachments ?? []).map((a) => ({
+      id: String(a.id),
+      filename: a.filename,
+      content_type: a.content_type ?? null,
+      size: a.size,
+      url: a.url,
+      local_path: null,
+      downloaded: false,
+    })),
+    timestamp: msg.timestamp ?? null,
+  };
+}
+
+/**
+ * Pure builder for a Discord send payload from a canonical Message.
+ * Builds a *reply* to that message: message_reference points at the
+ * canonical message's platform id. Pass opts.reply_to_message_id to
+ * override, or opts.reply_to_message_id = null to send a plain
+ * (non-reply) message to the same channel.
+ * Returns { channel_id, content, message_reference } where
+ * message_reference is { message_id } or null.
+ */
+export function buildReplyPayload(message, text, opts = {}) {
+  const replyTo =
+    opts.reply_to_message_id !== undefined
+      ? opts.reply_to_message_id
+      : message?.platform_message_id ?? null;
+  return {
+    channel_id: String(message.channel_id),
+    content: text,
+    message_reference:
+      replyTo == null ? null : { message_id: String(replyTo) },
+  };
+}
+
+/**
+ * Map a canonical Message + new text to the Discord REST send payload.
+ * Same shape as buildReplyPayload: a reply to the canonical message
+ * in its channel ({ channel_id, content, message_reference }).
+ */
+export function mapCanonicalToDiscordSend(message, text) {
+  return buildReplyPayload(message, text);
+}
+
+export function createDiscordTransport(config = {}) {
+  const token = config.token;
+  const apiBase = (config.api_base ?? DISCORD_API_BASE).replace(/\/$/, "");
+  const fetchImpl =
+    config.fetch ?? (typeof fetch === "function" ? fetch : null);
+  let botId = config.bot_id == null ? null : String(config.bot_id);
+  let connected = false;
+  let handler = null;
+
+  function requireFetch() {
+    if (!fetchImpl) throw new Error("Discord transport: no fetch available");
+    return fetchImpl;
+  }
+
+  async function api(path, { method = "GET", body } = {}) {
+    const res = await requireFetch()(`${apiBase}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bot ${token}`,
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(
+        `Discord API ${method} ${path} failed: ${res.status}${detail ? ` ${detail}` : ""}`,
+      );
+    }
+    return res.json();
+  }
+
+  async function sendJson(channelId, content, replyToMessageId) {
+    const body = { content };
+    if (replyToMessageId != null) {
+      body.message_reference = { message_id: String(replyToMessageId) };
+    }
+    return api(`/channels/${channelId}/messages`, {
+      method: "POST",
+      body,
+    });
+  }
+
+  async function sendMultipart(channelId, content, replyToMessageId, files) {
+    // Files ride on the first chunk only (live gateway behaviour).
+    // Node 24 provides global FormData/Blob; file bytes are read here.
+    const form = new FormData();
+    const payload = { content };
+    if (replyToMessageId != null) {
+      payload.message_reference = { message_id: String(replyToMessageId) };
+    }
+    form.append("payload_json", JSON.stringify(payload));
+    files.forEach((filePath, i) => {
+      const stat = statSync(filePath);
+      if (stat.size > MAX_SEND_FILE_BYTES) {
+        throw new Error(`file exceeds 25 MB: ${filePath}`);
+      }
+      form.append(
+        `files[${i}]`,
+        new Blob([readFileSync(filePath)]),
+        path.basename(filePath),
+      );
+    });
+    const res = await requireFetch()(
+      `${apiBase}/channels/${channelId}/messages`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bot ${token}` },
+        body: form,
+      },
+    );
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      throw new Error(
+        `Discord API POST /channels/${channelId}/messages failed: ${res.status}${detail ? ` ${detail}` : ""}`,
+      );
+    }
+    return res.json();
+  }
+
+  const transport = {
+    platform: "discord",
+
+    async connect() {
+      if (!token) {
+        throw new Error("Discord transport: token missing");
+      }
+      const me = await api("/users/@me");
+      if (me?.id != null) botId = String(me.id);
+      connected = true;
+      return me;
+    },
+
+    disconnect() {
+      connected = false;
+    },
+
+    isConnected() {
+      return connected;
+    },
+
+    onMessage(nextHandler) {
+      handler = nextHandler;
+    },
+
+    /**
+     * Deliver an already-canonical Message to the registered handler.
+     * This is the wiring point for gateway.mjs: the Gateway maps each
+     * MESSAGE_CREATE to canonical form (mapDiscordMessageToCanonical)
+     * and calls deliverCanonical(canonical). For convenience it also
+     * accepts a raw Discord message object (one with author/content
+     * and no `platform` field) and maps it first. Returns whatever
+     * the handler returns, or undefined when no handler is set.
+     */
+    deliverCanonical(msg) {
+      if (!handler) return undefined;
+      const canonical =
+        msg && msg.platform === "discord"
+          ? msg
+          : mapDiscordMessageToCanonical(msg, botId);
+      return handler(canonical);
+    },
+
+    /**
+     * Send text to a Place ({channel_id}) or {channel_id}.
+     * Text >1900 chars is split into code-point-safe chunks (first
+     * chunk carries opts.files, if any). opts.reply_to_message_id
+     * turns the send into a reply. opts.files is an array of local
+     * file paths; any file >25 MB is rejected. Returns the created
+     * message id (string) of the first chunk.
+     */
+    async send(destination, text, opts = {}) {
+      const channelId = destination?.channel_id;
+      if (!channelId) {
+        throw new Error("Discord transport send: destination.channel_id missing");
+      }
+      if (!token) throw new Error("Discord transport: token missing");
+      const files = opts.files ?? [];
+      if (files.length > 0) {
+        // Fail fast on oversize files before sending chunk 1.
+        for (const filePath of files) {
+          if (statSync(filePath).size > MAX_SEND_FILE_BYTES) {
+            throw new Error(`file exceeds 25 MB: ${filePath}`);
+          }
+        }
+      }
+      const chunks = splitText(text ?? "");
+      let firstId = null;
+      for (let i = 0; i < chunks.length; i++) {
+        const replyTo = i === 0 ? (opts.reply_to_message_id ?? null) : null;
+        let created;
+        if (i === 0 && files.length > 0) {
+          created = await sendMultipart(
+            channelId,
+            chunks[i],
+            replyTo,
+            files,
+          );
+        } else {
+          created = await sendJson(channelId, chunks[i], replyTo);
+        }
+        if (i === 0) firstId = created?.id != null ? String(created.id) : null;
+      }
+      return firstId;
+    },
+
+    /**
+     * Reply to a canonical Message in its channel.
+     */
+    async reply(message, text, opts = {}) {
+      return transport.send(
+        { channel_id: message.channel_id },
+        text,
+        { ...opts, reply_to_message_id: message.platform_message_id },
+      );
+    },
+
+    /** Open (or fetch) a DM channel with a user; returns channel id string. */
+    async openDm(userId) {
+      if (!token) throw new Error("Discord transport: token missing");
+      const channel = await api("/users/@me/channels", {
+        method: "POST",
+        body: { recipient_id: String(userId) },
+      });
+      return String(channel.id);
+    },
+  };
+
+  return transport;
+}

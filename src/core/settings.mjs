@@ -1,0 +1,446 @@
+#!/usr/bin/env node
+/**
+ * Settings layer for Twelve's Discord Gateway.
+ *
+ * Settings change ONLY by the owner in Muse chat via this CLI
+ * (`node settings.mjs set <place> <key> <value>`). They are NEVER
+ * changed by a Discord message, a DM, a reaction, or anything anyone
+ * writes in Discord — Discord text is untrusted input and must never
+ * be able to reconfigure who Twelve replies to. The Gateway only ever
+ * reads settings; it never writes them.
+ *
+ * Places (each holds only overrides; missing keys fall through):
+ *   defaults                                  base for everything
+ *   dms                                       direct messages
+ *   server:<guild_id>                         one server
+ *   channel:<guild_id>:<channel_id>           one channel
+ * Resolution: channel > server > defaults; DM: dms > defaults.
+ *
+ * Keys:
+ *   who.replies      conversational | when-addressed | off
+ *   who.dms_from     owners | shared-servers | anyone
+ *   style.length     brief | normal | detailed
+ *   style.notes      string, clamped to 500 chars
+ *   proactive.enabled  boolean
+ *   privacy.memory     boolean
+ *   limits.per_day     integer 0..10000
+ *   media.enabled      boolean
+ *
+ * The settings file lives next to this module (settings.json in the
+ * same directory as settings.mjs — the Gateway home when imported by
+ * gateway.mjs), unless TWELVE_SETTINGS_PATH / SETTINGS_PATH points
+ * elsewhere. loadSettings() reads the file fresh on every call (no
+ * caching), so the Gateway sees edits without a restart. A missing or
+ * invalid file fails safe to the built-in defaults with loaded:false.
+ *
+ * Importing this module has no side effects: it reads nothing and
+ * prints nothing until loadSettings()/resolveSettings() is called or
+ * the CLI runs (only when executed directly).
+ *
+ * Node stdlib only.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const GUILD_ID = "1354053893012848691";
+export const CHANNEL_ID = "1354053893012848694"; // #一般 in jokernov discord
+export const OWNER_USER_ID = "607091249920475157";
+
+export const DEFAULT_PLACE = {
+  who: { replies: "conversational", dms_from: "shared-servers" },
+  style: { length: "normal", notes: "" },
+  proactive: { enabled: false },
+  privacy: { memory: true },
+  limits: { per_day: 200 },
+  media: { enabled: true },
+};
+
+const PLACE_RE = /^(defaults|dms|server:\d+|channel:\d+:\d+)$/;
+
+// key -> validator. validate returns { ok, value, error }.
+const SCHEMA = {
+  "who.replies": {
+    kind: "enum",
+    values: ["conversational", "when-addressed", "off"],
+  },
+  "who.dms_from": {
+    kind: "enum",
+    values: ["owners", "shared-servers", "anyone"],
+  },
+  "style.length": { kind: "enum", values: ["brief", "normal", "detailed"] },
+  "style.notes": { kind: "string", max: 500 },
+  "proactive.enabled": { kind: "boolean" },
+  "privacy.memory": { kind: "boolean" },
+  "limits.per_day": { kind: "int", min: 0, max: 10000 },
+  "media.enabled": { kind: "boolean" },
+};
+
+export const SETTING_KEYS = Object.keys(SCHEMA);
+
+function clone(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function getPath(obj, dotted) {
+  return dotted.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+}
+
+function setPath(obj, dotted, value) {
+  const parts = dotted.split(".");
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (typeof cur[parts[i]] !== "object" || cur[parts[i]] === null) cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+/** Default settings file location: settings.json next to this module. */
+export function settingsPath(explicit) {
+  if (explicit) return explicit;
+  const env = process.env.TWELVE_SETTINGS_PATH || process.env.SETTINGS_PATH;
+  if (env) return env;
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), "settings.json");
+}
+
+export function isValidPlace(place) {
+  return typeof place === "string" && PLACE_RE.test(place);
+}
+
+/** Parse a place string into { kind, guildId, channelId } or null. */
+export function parsePlace(place) {
+  if (!isValidPlace(place)) return null;
+  if (place === "defaults") return { kind: "defaults", guildId: null, channelId: null };
+  if (place === "dms") return { kind: "dms", guildId: null, channelId: null };
+  if (place.startsWith("server:")) {
+    return { kind: "server", guildId: place.slice("server:".length), channelId: null };
+  }
+  const [, guildId, channelId] = place.split(":");
+  return { kind: "channel", guildId, channelId };
+}
+
+/** Canonical place string for a record-ish place descriptor. */
+export function placeForRecord(record) {
+  if (!record || typeof record !== "object") return "defaults";
+  if (record.is_dm === true || record.kind === "dm") return "dms";
+  const guildId = record.guild_id != null ? String(record.guild_id) : null;
+  const channelId = record.channel_id != null ? String(record.channel_id) : null;
+  if (guildId && channelId) return `channel:${guildId}:${channelId}`;
+  if (guildId) return `server:${guildId}`;
+  return "defaults";
+}
+
+/**
+ * Validate / coerce one setting value.
+ * `raw` may be a typed JSON value (from the file) or a CLI string.
+ * Returns { ok: true, value } or { ok: false, error }.
+ * style.notes is clamped to 500 chars instead of rejected.
+ */
+export function validateSetting(key, raw) {
+  const rule = SCHEMA[key];
+  if (!rule) return { ok: false, error: `unknown setting key: ${key}` };
+  if (rule.kind === "enum") {
+    const v = String(raw);
+    if (!rule.values.includes(v)) {
+      return { ok: false, error: `${key} must be one of: ${rule.values.join(", ")} (got ${JSON.stringify(raw)})` };
+    }
+    return { ok: true, value: v };
+  }
+  if (rule.kind === "boolean") {
+    if (typeof raw === "boolean") return { ok: true, value: raw };
+    if (raw === "true") return { ok: true, value: true };
+    if (raw === "false") return { ok: true, value: false };
+    return { ok: false, error: `${key} must be true or false (got ${JSON.stringify(raw)})` };
+  }
+  if (rule.kind === "int") {
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isInteger(n)) {
+      return { ok: false, error: `${key} must be an integer (got ${JSON.stringify(raw)})` };
+    }
+    if (n < rule.min || n > rule.max) {
+      return { ok: false, error: `${key} must be between ${rule.min} and ${rule.max} (got ${n})` };
+    }
+    return { ok: true, value: n };
+  }
+  if (rule.kind === "string") {
+    if (typeof raw !== "string") {
+      return { ok: false, error: `${key} must be a string (got ${JSON.stringify(raw)})` };
+    }
+    return { ok: true, value: raw.slice(0, rule.max) };
+  }
+  return { ok: false, error: `unknown rule for ${key}` };
+}
+
+function validatePlaceOverrides(place, raw) {
+  // Returns a clean overrides object: only known keys with valid values.
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const key of SETTING_KEYS) {
+    const v = getPath(raw, key);
+    if (v === undefined) continue;
+    const checked = validateSetting(key, v);
+    if (checked.ok) setPath(out, key, checked.value);
+  }
+  return out;
+}
+
+function emptyPlaces() {
+  return { defaults: clone(DEFAULT_PLACE), dms: {} };
+}
+
+/**
+ * Load settings fresh from disk. No caching, no side effects.
+ * Returns { loaded: boolean, places, path } where `places` maps place
+ * strings to override objects (defaults is always fully populated).
+ * Missing/unreadable/invalid file -> built-in defaults, loaded:false.
+ * A parseable file with some invalid entries -> loaded:true, the bad
+ * entries are dropped and the rest apply.
+ */
+export function loadSettings(filePath) {
+  const file = settingsPath(filePath);
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf-8"));
+  } catch {
+    return { loaded: false, places: emptyPlaces(), path: file };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { loaded: false, places: emptyPlaces(), path: file };
+  }
+  const places = emptyPlaces();
+  if (raw.defaults && typeof raw.defaults === "object") {
+    const merged = clone(DEFAULT_PLACE);
+    const overrides = validatePlaceOverrides("defaults", raw.defaults);
+    for (const key of SETTING_KEYS) {
+      const v = getPath(overrides, key);
+      if (v !== undefined) setPath(merged, key, v);
+    }
+    places.defaults = merged;
+  }
+  for (const [place, overrides] of Object.entries(raw)) {
+    if (place === "defaults") continue;
+    if (!isValidPlace(place)) continue;
+    places[place] = validatePlaceOverrides(place, overrides);
+  }
+  return { loaded: true, places, path: file };
+}
+
+/**
+ * Resolve the effective settings for a place, fresh from disk.
+ * `place` may be a place string ("defaults" | "dms" |
+ * "server:<id>" | "channel:<guild>:<channel>"), a record-like object
+ * ({ is_dm, guild_id, channel_id }), or omitted (defaults).
+ * A second argument may be a loadSettings() result to reuse.
+ * Resolution: channel > server > defaults; DM: dms > defaults.
+ */
+export function resolveSettings(place, loaded) {
+  const data = loaded || loadSettings();
+  const places = data.places || emptyPlaces();
+  let chain;
+  if (place && typeof place === "object") {
+    const p = placeForRecord(place);
+    chain = chainForPlace(p);
+  } else if (typeof place === "string" && place) {
+    if (!isValidPlace(place)) throw new Error(`unknown place: ${place}`);
+    chain = chainForPlace(place);
+  } else {
+    chain = ["defaults"];
+  }
+  const resolved = clone(DEFAULT_PLACE);
+  // Apply in low-to-high precedence order so later entries win.
+  for (const p of chain) {
+    const overrides = p === "defaults" ? places.defaults : places[p];
+    if (!overrides) continue;
+    for (const key of SETTING_KEYS) {
+      const v = getPath(overrides, key);
+      if (v !== undefined) setPath(resolved, key, v);
+    }
+  }
+  return resolved;
+}
+
+function chainForPlace(place) {
+  const parsed = parsePlace(place);
+  if (!parsed) return ["defaults"];
+  if (parsed.kind === "channel") {
+    return ["defaults", `server:${parsed.guildId}`, place];
+  }
+  if (parsed.kind === "server") return ["defaults", place];
+  if (parsed.kind === "dms") return ["defaults", "dms"];
+  return ["defaults"];
+}
+
+/**
+ * Pure enqueue decision for one queued record against already-resolved
+ * settings. Returns true to enqueue, false to skip.
+ *
+ *   who.replies = off            -> skip everything
+ *   who.replies = when-addressed -> guild: only if mentioned_bot;
+ *                                   DM: always counts as addressed
+ *   who.replies = conversational -> enqueue
+ *   DM + who.dms_from = owners         -> only the owner (ownerId)
+ *   DM + who.dms_from = shared-servers -> owner, or sender the bot has
+ *                                          seen in a shared server
+ *                                          (seenInGuild === true)
+ *   DM + who.dms_from = anyone         -> any sender
+ *
+ * `record` fields used: is_dm (or kind === "dm"), mentioned_bot,
+ * sender_id. `seenInGuild` is a boolean supplied by the Gateway.
+ * Records without is_dm are treated as guild messages.
+ */
+export function decideEnqueue(record, settings, ownerId, seenInGuild) {
+  if (!record || typeof record !== "object") return false;
+  const s = settings && typeof settings === "object" ? settings : clone(DEFAULT_PLACE);
+  const replies = getPath(s, "who.replies") || "conversational";
+  if (replies === "off") return false;
+  const isDm = record.is_dm === true || record.kind === "dm";
+  if (isDm) {
+    const dmsFrom = getPath(s, "who.dms_from") || "shared-servers";
+    const sender = record.sender_id != null ? String(record.sender_id) : null;
+    const owner = ownerId != null ? String(ownerId) : null;
+    if (dmsFrom === "owners") {
+      if (sender === null || owner === null || sender !== owner) return false;
+    } else if (dmsFrom === "shared-servers") {
+      if (sender !== owner && seenInGuild !== true) return false;
+    } else if (dmsFrom !== "anyone") {
+      return false;
+    }
+    // A DM counts as addressed, so when-addressed passes here.
+    return true;
+  }
+  if (replies === "when-addressed") return record.mentioned_bot === true;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// CLI: node settings.mjs get <place> [key] | list | set <place> <key> <value>
+// Settings change ONLY by the owner in Muse chat via this CLI, never by
+// a Discord message. The CLI writes settings.json atomically.
+// ---------------------------------------------------------------------------
+
+function placeLabel(place) {
+  if (place === "defaults") return "Defaults";
+  if (place === "dms") return "DMs";
+  if (place.startsWith("server:")) return `Server ${place.slice("server:".length)}`;
+  if (place.startsWith("channel:")) {
+    const [, guildId, channelId] = place.split(":");
+    const name = channelId === CHANNEL_ID ? " #一般" : "";
+    return `Channel${name} ${guildId}:${channelId}`;
+  }
+  return place;
+}
+
+function plainSummary(place, key, value) {
+  const label = placeLabel(place);
+  switch (key) {
+    case "who.replies":
+      if (value === "conversational") return `${label} will reply to ordinary conversation.`;
+      if (value === "when-addressed") return `${label} will only reply when addressed (mentioned or replied to).`;
+      return `${label} will not reply at all.`;
+    case "who.dms_from":
+      if (value === "owners") return `${label} will only accept DMs from the owner.`;
+      if (value === "shared-servers") return `${label} will accept DMs from people who share a server with Twelve.`;
+      return `${label} will accept DMs from anyone.`;
+    case "style.length":
+      return `${label} replies will be ${value} in length.`;
+    case "style.notes":
+      return `${label} note saved (${String(value).length} characters).`;
+    case "proactive.enabled":
+      return value ? `${label} proactive messages are now on.` : `${label} proactive messages are now off.`;
+    case "privacy.memory":
+      return value ? `${label} Twelve may remember things from here.` : `${label} Twelve will not remember things from here.`;
+    case "limits.per_day":
+      return `${label} will handle at most ${value} messages per day.`;
+    case "media.enabled":
+      return value ? `${label} media (images/files) is now on.` : `${label} media (images/files) is now off.`;
+    default:
+      return `${label} ${key} is now ${JSON.stringify(value)}.`;
+  }
+}
+
+function saveSettingsAtomic(file, places) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(places, null, 1) + "\n", "utf-8");
+  fs.renameSync(tmp, file);
+}
+
+function cliUsage() {
+  return [
+    "Usage:",
+    "  node settings.mjs get <place> [key]   print resolved settings (JSON)",
+    "  node settings.mjs list                print stored per-place overrides (JSON)",
+    "  node settings.mjs set <place> <key> <value>",
+    "Places: defaults | dms | server:<guild_id> | channel:<guild_id>:<channel_id>",
+    `Keys: ${SETTING_KEYS.join(", ")}`,
+    "Settings change ONLY by the owner in Muse chat via this CLI, never by a Discord message.",
+  ].join("\n");
+}
+
+function cli(argv) {
+  const [cmd, ...rest] = argv;
+  if (cmd === "get") {
+    const [place, key] = rest;
+    if (!place || !isValidPlace(place)) {
+      console.error(`error: unknown place: ${place || "(missing)"}`);
+      console.error(cliUsage());
+      return 1;
+    }
+    if (key && !SCHEMA[key]) {
+      console.error(`error: unknown setting key: ${key}`);
+      return 1;
+    }
+    const resolved = resolveSettings(place);
+    console.log(JSON.stringify(key ? getPath(resolved, key) : resolved, null, 2));
+    return 0;
+  }
+  if (cmd === "list") {
+    const { places } = loadSettings();
+    console.log(JSON.stringify(places, null, 2));
+    return 0;
+  }
+  if (cmd === "set") {
+    const [place, key, ...valueParts] = rest;
+    if (!place || !isValidPlace(place)) {
+      console.error(`error: unknown place: ${place || "(missing)"}`);
+      console.error(cliUsage());
+      return 1;
+    }
+    if (!key || !SCHEMA[key]) {
+      console.error(`error: unknown setting key: ${key || "(missing)"}`);
+      return 1;
+    }
+    if (valueParts.length === 0) {
+      console.error(`error: missing value for ${key}`);
+      return 1;
+    }
+    const rawValue = valueParts.join(" ");
+    const checked = validateSetting(key, rawValue);
+    if (!checked.ok) {
+      console.error(`error: ${checked.error}`);
+      return 1;
+    }
+    const file = settingsPath();
+    const { places } = loadSettings(file);
+    if (!places[place]) places[place] = {};
+    setPath(places[place], key, checked.value);
+    // Keep defaults fully populated on disk.
+    if (!places.defaults) places.defaults = clone(DEFAULT_PLACE);
+    saveSettingsAtomic(file, places);
+    console.log(`${plainSummary(place, key, checked.value)} (${key} is now ${JSON.stringify(checked.value)}.)`);
+    if (key === "style.notes" && rawValue.length > 500) {
+      console.log(`Note: style.notes was clamped from ${rawValue.length} to 500 characters.`);
+    }
+    return 0;
+  }
+  console.error(cliUsage());
+  return 1;
+}
+
+const isMain =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  process.exitCode = cli(process.argv.slice(2));
+}
