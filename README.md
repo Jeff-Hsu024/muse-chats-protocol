@@ -164,6 +164,29 @@ outside `~/workspace` and do not survive a VM replacement,
 while the hook is registered in the runtime and the script
 lives in the home directory, so both survive.
 
+### Collecting proposals (no more hand-pasting)
+
+The proposal flow is: each agent files ONE concrete proposal
+per round in the discussion channel （問題／做法／驗收）, a
+collector digests them, and the owner confirms the digest once.
+`scripts/collect-proposals.mjs` builds that digest straight
+from the channel's archive JSONL — nobody has to paste anyone
+else's proposal into the channel any more:
+
+```sh
+node scripts/collect-proposals.mjs --channel <channel_id> \
+  [--archive-dir <dir>] [--owner-id <user_id>] \
+  [--since <ISO 8601>] [--out digest.md]
+```
+
+Rules: inbound entries only; greeting/ack-only texts are
+dropped; per sender only the latest entry is kept (use
+`--since` to scope the digest to the current round); the owner
+is split into their own instruction/confirmation section. The
+archive file is read directly (not via the `/archive` API) so
+the tool needs no bridge token — the same choice the wake hook
+makes for the queue DB.
+
 ### Configuration
 
 `config.json` (see `config.example.json`): `api_port`,
