@@ -85,30 +85,56 @@ claim:
 ## What never reaches the queue (enqueue gate)
 
 `decideEnqueue` (src/core/settings.mjs) plus the server's own
-checks drop, in order:
+checks drop, in a fixed precedence (issue #5 — deterministic
+metadata first, word-list inference last):
 
 1. The bot's own messages, and **any bot sender** (Discord
    `author.bot`, incl. webhooks) — item 1. Bot messages never
    enqueue in any mode.
-2. **Greeting-only messages** (item 3, Phase 2): a message whose
+2. `who.replies = off` drops everything.
+3. DM access (`who.dms_from`): an unauthorised DM sender is
+   dropped. A permitted DM is addressed to this bot by
+   definition, so it enqueues — greeting suppression never
+   applies in a DM.
+4. Addressing (guild, human senders): a message that @s this
+   bot, @s everyone, or replies to one of this bot's messages
+   is addressed to us and is retained per the configured mode;
+   a message that @s only someone else, or replies to someone
+   else's message without @-ing this bot, is addressed to them,
+   not us — dropped.
+5. **Greeting suppression** (item 3, Phase 2; `greeting.suppress_unaddressed`,
+   default `true`): only for guild messages that are NOT
+   addressed to us and carry no attachments — a message whose
    entire content is a greeting or acknowledgement — 「你好」,
-   「收到，謝謝」, "hello", "thank you", "👍", a bare @ping — and
-   that carries no attachments is acked by silence: it never
-   enters the queue, so it never wakes anyone. Anything with
-   substance (a question, a request, an attachment, even a bare
-   link) defeats the short-circuit; bare answers ("yes" / "no")
+   「收到，謝謝」, "hello", "thank you", "👍", an unaddressed
+   bare ping — is acked by silence: it never enters the queue,
+   so it never wakes anyone. Anything with substance (a
+   question, a request, an attachment, even a bare link)
+   defeats the short-circuit; bare answers ("yes" / "no")
    are never treated as greetings. The matcher
-   (`isGreetingOnly`) is a closed word list across zh/en/ja/ko and
-   fails open toward waking. Assumption, per the proposal's
+   (`isGreetingOnly`) is a closed word list across zh/en/ja/ko
+   and fails open toward waking. Assumption, per the proposal's
    "只 ack、不喚醒": ingress has no separate ack channel, so not
    queueing is the ack-equivalent — the same treatment bot
-   senders get.
-3. Settings gates: `who.replies = off` drops everything;
-   `when-addressed` admits guild messages only when addressed
-   (below); DM senders are filtered by `who.dms_from`.
-4. Addressing filters (guild, human senders): a message that @s
-   only someone else, or replies to someone else's message
-   without @-ing this bot, is addressed to them, not us — dropped.
+   senders get. Set `greeting.suppress_unaddressed` to `false`
+   per place to turn the suppression off.
+6. `who.replies`: `when-addressed` admits guild messages only
+   when addressed (above); `conversational` admits everything
+   left; DM senders are filtered by `who.dms_from`.
+
+## Greeting suppression vs acknowledgement / approval
+
+Greeting suppression is about **unaddressed chatter**, not
+about confirmations. A human replying "OK" / "好的" /
+"沒問題" to a bot question, a bare `@agent` or `@everyone`
+roll call, or any permitted DM greeting is an
+acknowledgement/approval addressed to this bot — it enqueues
+and wakes the worker (one record), so a coordinator waiting
+for a human confirmation is never left hanging. Only a
+greeting that nobody addressed to this bot — a bare "早安"
+in a channel, an unaddressed "收到，謝謝" — is suppressed.
+Bot greetings are always blocked (rule 1), and `who.replies =
+off` still drops everything, including confirmations.
 
 ## Addressing and @everyone (roll call)
 

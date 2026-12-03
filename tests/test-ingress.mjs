@@ -1036,14 +1036,13 @@ test("server: @everyone roll call counts as addressed in when-addressed mode", a
       }),
       null,
     );
-    // An @everyone PURE GREETING is still short-circuited (item 3
-    // wins over addressing: there is nothing to act on).
-    assert.equal(
-      enqueue({ text: "@everyone 早安", mentioned: true, mention_everyone: true }),
-      null,
-    );
+    // An @everyone PURE GREETING is a roll call, not chatter:
+    // addressing wins over greeting suppression (issue #5), so
+    // it queues too.
+    const rollCallGreeting = enqueue({ text: "@everyone 早安", mentioned: true, mention_everyone: true });
+    assert.ok(rollCallGreeting && rollCallGreeting.status === "pending");
     const pending = await apiGet(port, "pending?limit=100");
-    assert.equal(pending.length, 1);
+    assert.equal(pending.length, 2);
     assert.equal(pending[0].text, "@everyone roll call: please report your status");
   } finally {
     ctx.close();
@@ -1063,7 +1062,7 @@ async function apiPost(port, endpoint, body) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-test("server: pure greetings are short-circuited at enqueue (item 3)", async () => {
+test("server: pure greetings are short-circuited at enqueue (item 3, context-aware — issue #5)", async () => {
   const home = tempHome();
   writeLiveSettings(home);
   writeStagingConfig(home, { transports: { discord: { enabled: false } } });
@@ -1085,11 +1084,30 @@ test("server: pure greetings are short-circuited at enqueue (item 3)", async () 
       ...overrides,
     });
   try {
-    // Pure greetings / acks never reach the queue.
+    // Pure UNADDRESSED greetings / acks never reach the queue.
     assert.equal(enqueue({ text: "你好" }), null);
-    assert.equal(enqueue({ text: "hello <@1577877116727590912>", mentioned: true }), null);
     assert.equal(enqueue({ text: "收到，謝謝" }), null);
     assert.equal(enqueue({ text: "👍" }), null);
+    // …but addressed confirmations do: a human replying "OK" to a
+    // bot question, a bare @agent greeting, and a DM "OK" all queue.
+    const replyOk = enqueue({
+      text: "OK",
+      reply_to: { message_id: "1577885684600143995", sender_id: BOT_ID, sender_name: "Twelve", text: "要繼續嗎？" },
+    });
+    assert.ok(replyOk && replyOk.status === "pending", "reply-to-bot OK queues");
+    const atGreeting = enqueue({
+      text: "hello <@1577877116727590912>",
+      mentioned: true,
+      mentioned_user_ids: [BOT_ID],
+    });
+    assert.ok(atGreeting && atGreeting.status === "pending", "bare @agent greeting queues");
+    const dmOk = enqueue({
+      text: "好的",
+      is_dm: true,
+      channel_id: "1577875344449605793",
+      server_id: null,
+    });
+    assert.ok(dmOk && dmOk.status === "pending", "DM confirmation queues");
     // Greeting + substance queues normally.
     const withQuestion = enqueue({ text: "你好，請問部署好了嗎？" });
     assert.ok(withQuestion && withQuestion.status === "pending");
@@ -1100,7 +1118,7 @@ test("server: pure greetings are short-circuited at enqueue (item 3)", async () 
     });
     assert.ok(withFile && withFile.status === "pending");
     const pending = await apiGet(port, "pending?limit=100");
-    assert.equal(pending.length, 2);
+    assert.equal(pending.length, 5);
   } finally {
     ctx.close();
   }

@@ -19,6 +19,9 @@
  * Keys:
  *   who.replies      conversational | when-addressed | off
  *   who.dms_from     owners | shared-servers | anyone
+ *   greeting.suppress_unaddressed  boolean (default true) —
+ *     suppress greeting-only messages that are NOT addressed
+ *     to this bot, guild channels only (issue #5)
  *   style.length     brief | normal | detailed
  *   style.notes      string, clamped to 500 chars
  *   proactive.enabled  boolean
@@ -52,6 +55,7 @@ export const OWNER_USER_ID = "607091249920475157";
 
 export const DEFAULT_PLACE = {
   who: { replies: "conversational", dms_from: "shared-servers" },
+  greeting: { suppress_unaddressed: true },
   style: { length: "normal", notes: "" },
   proactive: { enabled: false },
   privacy: { memory: true },
@@ -71,6 +75,7 @@ const SCHEMA = {
     kind: "enum",
     values: ["owners", "shared-servers", "anyone"],
   },
+  "greeting.suppress_unaddressed": { kind: "boolean" },
   "style.length": { kind: "enum", values: ["brief", "normal", "detailed"] },
   "style.notes": { kind: "string", max: 500 },
   "proactive.enabled": { kind: "boolean" },
@@ -382,15 +387,30 @@ export function isGreetingOnly(text) {
  * Pure enqueue decision for one queued record against already-resolved
  * settings. Returns true to enqueue, false to skip.
  *
- *   who.replies = off            -> skip everything
- *   who.replies = when-addressed -> guild: only if mentioned_bot;
- *                                   DM: always counts as addressed
- *   who.replies = conversational -> enqueue
- *   DM + who.dms_from = owners         -> only the owner (ownerId)
- *   DM + who.dms_from = shared-servers -> owner, or sender the bot has
- *                                          seen in a shared server
- *                                          (seenInGuild === true)
- *   DM + who.dms_from = anyone         -> any sender
+ * Precedence (issue #5, explicit — deterministic metadata first,
+ * word-list inference last):
+ *   1. Hard bot-source policy: bot senders never enqueue (item 1).
+ *   2. `who.replies = off` drops everything.
+ *   3. DM access (`who.dms_from`): an unauthorised DM sender is
+ *      dropped. A permitted DM is addressed to this bot by
+ *      definition, so it enqueues — greeting suppression never
+ *      applies in a DM, and a human "OK" / "好的" / "沒問題" there
+ *      is a confirmation, not chatter to drop.
+ *   4. Guild addressing (deterministic metadata): a message that
+ *      @s this bot, @s everyone, or replies to one of this bot's
+ *      messages is addressed to us and is retained per the
+ *      configured mode — a bare @agent or @everyone roll call, and
+ *      a human replying "OK" to a bot question, all enqueue.
+ *      A message that @s only someone else, or replies to someone
+ *      else's message without @-ing us, is addressed to them — dropped.
+ *   5. Greeting suppression (optional, `greeting.suppress_unaddressed`,
+ *      default true): only for guild messages that are NOT addressed
+ *      to us and carry no attachments. A greeting-only message
+ *      ("早安", "收到，謝謝") in unaddressed channel chatter is
+ *      acked by silence and never queued. It never overrides an
+ *      addressed confirmation, a DM, or an attachment.
+ *   6. `who.replies`: when-addressed admits guild messages only
+ *      when addressed; conversational admits everything left.
  *
  * `record` fields used: is_dm (or kind === "dm"), mentioned_bot,
  * sender_id, sender_is_bot (or author_is_bot / author.bot — a bot
@@ -405,27 +425,21 @@ export function isGreetingOnly(text) {
  * Addressing filters (2026-12-03, Chieh confirmed, record 59):
  * the bot's own identity is known at setup and passed in as `botId`
  * (config.bot_id, confirmed via GET /users/@me on connect), and the
- * harness — this function — applies it to human guild messages:
- *   - @ someone else: a human message that explicitly @s a user
- *     (another bot, e.g. @Zero, or another person) and does not @
- *     this bot, @everyone, or reply to this bot's message is
- *     addressed to them, not us -> skip.
- *   - reply to someone else: a human message replying to a message
- *     whose author is not this bot, and not @-ing this bot or
- *     @everyone, is addressed to that author -> skip.
+ * harness — this function — applies it to human guild messages.
  * Only "@ me" (@self, @everyone, or a reply to one of my messages)
  * passes. A plain message with no @ and no reply is untouched
- * (conversational mode still enqueues it). DMs are exempt: a DM is
+ * (conversational mode still enqueues it, unless it is
+ * greeting-only and suppression is on). DMs are exempt: a DM is
  * addressed to this bot by definition, so replying to your own
  * message in a DM still enqueues. When `botId` is unknown the
  * filters cannot tell who "me" is and fail open (no filtering).
  */
 export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
   if (!record || typeof record !== "object") return false;
-  // Item 1: drop bot senders (other agents' bots, webhook authors —
-  // Discord sets author.bot on both). Checked before every settings
-  // rule so no mode (conversational / when-addressed / any DM policy)
-  // can admit a bot message.
+  // 1. Hard bot-source policy: drop bot senders (other agents'
+  // bots, webhook authors — Discord sets author.bot on both).
+  // Checked before every other rule so no mode (conversational /
+  // when-addressed / any DM policy) can admit a bot message.
   const senderIsBot =
     record.sender_is_bot === true ||
     record.author_is_bot === true ||
@@ -433,21 +447,14 @@ export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
       typeof record.author === "object" &&
       record.author.bot === true);
   if (senderIsBot) return false;
-  // Item 3 (greeting short-circuit, Zero's proposal item 3, Phase 2):
-  // a message whose whole content is a greeting or acknowledgement
-  // and that carries no attachments has nothing to act on. It is
-  // acked by silence — never queued, so it never wakes the worker.
-  // (Ingress has no separate ack channel; not queueing is the
-  // ack-equivalent, exactly like the bot-sender skip above.) Any
-  // substantive content — a question, a request, an attachment —
-  // defeats the short-circuit; see isGreetingOnly.
-  const hasAttachments =
-    Array.isArray(record.attachments) && record.attachments.length > 0;
-  if (!hasAttachments && isGreetingOnly(record.text)) return false;
   const s = settings && typeof settings === "object" ? settings : clone(DEFAULT_PLACE);
   const replies = getPath(s, "who.replies") || "conversational";
+  // 2. Settings off drops everything, including confirmations.
   if (replies === "off") return false;
   const isDm = record.is_dm === true || record.kind === "dm";
+  // 3. DM access restrictions, then a permitted DM always enqueues:
+  // a DM is addressed to this bot by definition, so greeting
+  // suppression (step 5) never applies here.
   if (isDm) {
     const dmsFrom = getPath(s, "who.dms_from") || "shared-servers";
     const sender = record.sender_id != null ? String(record.sender_id) : null;
@@ -462,17 +469,18 @@ export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
     // A DM counts as addressed, so when-addressed passes here.
     return true;
   }
-  // Addressing filters (guild only, botId known — see the doc above).
-  // A message is addressed to this bot when it @s this bot, @s
-  // everyone, replies to one of this bot's messages, or carries the
-  // adapter's mentioned flag for this bot.
+  // 4. Guild addressing from deterministic metadata (botId known).
+  // addressedToSelf is true when the message @s this bot, @s
+  // everyone, replies to one of this bot's messages, or carries
+  // the adapter's mentioned flag for this bot.
+  let addressedToSelf = false;
   if (botId != null) {
     const selfId = String(botId);
     const mentionedIds = mentionedUserIdsOf(record);
     const mentionEveryone = record.mention_everyone === true;
     const replyToSender =
       record.reply_to?.sender_id != null ? String(record.reply_to.sender_id) : null;
-    const addressedToSelf =
+    addressedToSelf =
       mentionEveryone ||
       mentionedIds.includes(selfId) ||
       replyToSender === selfId ||
@@ -487,7 +495,33 @@ export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
       return false;
     }
   }
-  if (replies === "when-addressed") return record.mentioned_bot === true;
+  // 5. Greeting suppression — ONLY for unaddressed guild chatter
+  // with no attachments. An addressed confirmation ("OK" as a
+  // reply to a bot question, a bare @agent / @everyone roll call)
+  // never reaches this check. Item 3 (greeting short-circuit,
+  // Zero's proposal item 3, Phase 2): a message whose whole
+  // content is a greeting or acknowledgement has nothing to act
+  // on. It is acked by silence — never queued, so it never wakes
+  // the worker. (Ingress has no separate ack channel; not
+  // queueing is the ack-equivalent, exactly like the bot-sender
+  // skip above.) Any substantive content — a question, a request,
+  // an attachment — defeats the short-circuit; see isGreetingOnly.
+  // Disabled per place with greeting.suppress_unaddressed=false.
+  const suppressGreeting = getPath(s, "greeting.suppress_unaddressed");
+  const hasAttachments =
+    Array.isArray(record.attachments) && record.attachments.length > 0;
+  if (
+    suppressGreeting !== false &&
+    !addressedToSelf &&
+    !hasAttachments &&
+    isGreetingOnly(record.text)
+  ) {
+    return false;
+  }
+  // 6. Configured reply mode. when-addressed admits only messages
+  // addressed to this bot (deterministic metadata above, or the
+  // adapter's mentioned flag when botId is unknown).
+  if (replies === "when-addressed") return addressedToSelf || record.mentioned_bot === true;
   return true;
 }
 
@@ -520,6 +554,10 @@ function plainSummary(place, key, value) {
       if (value === "owners") return `${label} will only accept DMs from the owner.`;
       if (value === "shared-servers") return `${label} will accept DMs from people who share a server with Twelve.`;
       return `${label} will accept DMs from anyone.`;
+    case "greeting.suppress_unaddressed":
+      return value
+        ? `${label} greeting-only messages that are not addressed to Twelve are suppressed.`
+        : `${label} greeting-only messages are no longer suppressed.`;
     case "style.length":
       return `${label} replies will be ${value} in length.`;
     case "style.notes":

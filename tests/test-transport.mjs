@@ -578,26 +578,29 @@ test("isGreetingOnly: anything substantive is NOT greeting-only", () => {
   assert.equal(isGreetingOnly(42), false);
 });
 
-test("decideEnqueueCore: greeting short-circuit (item 3)", () => {
+test("decideEnqueueCore: greeting short-circuit (item 3, context-aware — issue #5)", () => {
   const conversational = { who: { replies: "conversational", dms_from: "shared-servers" } };
   const whenAddressed = { who: { replies: "when-addressed", dms_from: "shared-servers" } };
   const OWNER = "607091249920475157";
   const base = { sender_id: OWNER, is_dm: false, mentioned_bot: false };
-  // Pure greetings never enqueue, in any mode.
+  // Pure UNADDRESSED greetings never enqueue, in any mode.
   assert.equal(decideEnqueueCore({ ...base, text: "早安" }, conversational, OWNER, false, BOT_ID), false);
   assert.equal(decideEnqueueCore({ ...base, text: "收到，謝謝" }, conversational, OWNER, false, BOT_ID), false);
+  // …but an ADDRESSED pure greeting does enqueue: a bare @agent
+  // greeting is a roll call, not chatter to drop.
   assert.equal(
     decideEnqueueCore(
       { ...base, text: `<@${BOT_ID}> 你好`, mentioned_bot: true, mentioned_user_ids: [BOT_ID] },
       whenAddressed, OWNER, false, BOT_ID,
     ),
-    false,
-    "even an addressed pure greeting is short-circuited",
+    true,
+    "an addressed pure greeting enqueues (issue #5)",
   );
-  // …including in DMs (owner greeting the bot still carries nothing to do).
+  // …and in DMs a greeting/confirmation from a permitted sender
+  // enqueues too — a DM is addressed by definition.
   assert.equal(
     decideEnqueueCore({ sender_id: OWNER, is_dm: true, text: "嗨" }, conversational, OWNER, true, BOT_ID),
-    false,
+    true,
   );
   // Greeting + substance enqueues.
   assert.equal(
@@ -621,6 +624,95 @@ test("decideEnqueueCore: greeting short-circuit (item 3)", () => {
   );
   // Non-greeting short replies are untouched.
   assert.equal(decideEnqueueCore({ ...base, text: "yes" }, conversational, OWNER, false, BOT_ID), true);
+});
+
+test("decideEnqueueCore: greeting suppression precedence (issue #5)", () => {
+  const conversational = { who: { replies: "conversational", dms_from: "shared-servers" } };
+  const whenAddressed = { who: { replies: "when-addressed", dms_from: "shared-servers" } };
+  const off = { who: { replies: "off", dms_from: "shared-servers" } };
+  const noSuppress = {
+    who: { replies: "conversational", dms_from: "shared-servers" },
+    greeting: { suppress_unaddressed: false },
+  };
+  const OWNER = "607091249920475157";
+  const OTHER = "1466464950602957036"; // Zero
+  const base = { sender_id: OWNER, is_dm: false, mentioned_bot: false };
+  const replyToBot = (text) => ({
+    ...base,
+    text,
+    reply_to: { message_id: "1577885684600143995", sender_id: BOT_ID, sender_name: "Twelve", text: "要繼續嗎？" },
+  });
+  // 1. Owner replies "OK" / "好的" / "沒問題" to a bot question:
+  // one record each, in both modes.
+  for (const t of ["OK", "好的", "沒問題"]) {
+    assert.equal(decideEnqueueCore(replyToBot(t), conversational, OWNER, false, BOT_ID), true, t);
+    assert.equal(decideEnqueueCore(replyToBot(t), whenAddressed, OWNER, false, BOT_ID), true, t);
+  }
+  // 2. DM confirmations follow conversational behaviour, and the
+  // DM access restriction is preserved.
+  for (const t of ["OK", "好的", "沒問題", "嗨"]) {
+    assert.equal(
+      decideEnqueueCore({ sender_id: OWNER, is_dm: true, text: t }, conversational, OWNER, true, BOT_ID),
+      true, `DM ${t}`,
+    );
+  }
+  assert.equal(
+    decideEnqueueCore({ sender_id: "999888777666555444", is_dm: true, text: "OK" }, conversational, OWNER, false, BOT_ID),
+    false,
+    "unauthorised DM sender still dropped",
+  );
+  // 3. Bare @agent and @everyone roll calls are retained.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `<@${BOT_ID}>`, mentioned_bot: true, mentioned_user_ids: [BOT_ID] },
+      whenAddressed, OWNER, false, BOT_ID,
+    ),
+    true,
+    "bare @agent roll call",
+  );
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: "@everyone", mention_everyone: true, mentioned_bot: true },
+      whenAddressed, OWNER, false, BOT_ID,
+    ),
+    true,
+    "bare @everyone roll call",
+  );
+  // 4. Unaddressed greeting-only chatter can still be suppressed,
+  // and the suppression is optional per place.
+  assert.equal(decideEnqueueCore({ ...base, text: "早安" }, conversational, OWNER, false, BOT_ID), false);
+  assert.equal(decideEnqueueCore({ ...base, text: "早安" }, noSuppress, OWNER, false, BOT_ID), true);
+  // 5. Bot greetings remain blocked; settings off still drops
+  // everything, including confirmations.
+  assert.equal(
+    decideEnqueueCore({ sender_id: OTHER, sender_is_bot: true, is_dm: false, text: "早安" }, conversational, OWNER, false, BOT_ID),
+    false,
+    "bot greeting blocked",
+  );
+  assert.equal(decideEnqueueCore(replyToBot("OK"), off, OWNER, false, BOT_ID), false, "off drops confirmations");
+  assert.equal(
+    decideEnqueueCore({ sender_id: OWNER, is_dm: true, text: "OK" }, off, OWNER, true, BOT_ID),
+    false,
+    "off drops DM confirmations",
+  );
+  // 6. Addressing still wins over a greeting: @ another bot, or a
+  // reply to someone else, with greeting text is dropped.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `<@${OTHER}> 早安`, mentioned_user_ids: [OTHER] },
+      conversational, OWNER, false, BOT_ID,
+    ),
+    false,
+    "@ another bot greeting dropped by addressing",
+  );
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: "OK", reply_to: { message_id: "1", sender_id: OTHER, sender_name: "Zero", text: "hi" } },
+      conversational, OWNER, false, BOT_ID,
+    ),
+    false,
+    "reply to someone else dropped by addressing",
+  );
 });
 
 // ------------------------------------------------------- Discord send payload

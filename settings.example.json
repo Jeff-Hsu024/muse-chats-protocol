@@ -5,6 +5,9 @@
     }
   },
   "defaults": {
+    "greeting": {
+      "suppress_unaddressed": true
+    },
     "limits": {
       "per_day": 200
     },
