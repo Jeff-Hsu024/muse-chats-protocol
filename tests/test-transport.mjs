@@ -162,6 +162,47 @@ test("discord: a bot author's @ does not count as mentioned (item 2)", () => {
   assert.equal(human.sender_is_bot, false);
 });
 
+test("discord: explicit mentions are carried (mentioned_user_ids, @everyone)", () => {
+  const OTHER_BOT = "1466464950602957036"; // Zero
+  // @ another bot only: mentioned_user_ids lists them, mentioned stays false.
+  const other = mapDiscordMessageToCanonical(
+    guildMessage({
+      content: `hey <@${OTHER_BOT}> what do you think?`,
+      mentions: [{ id: OTHER_BOT, username: "Zero", bot: true }],
+    }),
+    BOT_ID,
+  );
+  assert.deepEqual(other.mentioned_user_ids, [OTHER_BOT]);
+  assert.equal(other.mention_everyone, false);
+  assert.equal(other.mentioned, false);
+  // @ self + @ another bot: both ids carried, mentioned true.
+  const both = mapDiscordMessageToCanonical(
+    guildMessage({
+      content: `hey <@${BOT_ID}> and <@${OTHER_BOT}>`,
+      mentions: [
+        { id: BOT_ID, username: "Twelve", bot: true },
+        { id: OTHER_BOT, username: "Zero", bot: true },
+      ],
+    }),
+    BOT_ID,
+  );
+  assert.deepEqual(both.mentioned_user_ids, [BOT_ID, OTHER_BOT]);
+  assert.equal(both.mentioned, true);
+  // @everyone counts as addressed to us, and is flagged.
+  const everyone = mapDiscordMessageToCanonical(
+    guildMessage({ content: "@everyone discuss this", mention_everyone: true }),
+    BOT_ID,
+  );
+  assert.equal(everyone.mention_everyone, true);
+  assert.equal(everyone.mentioned, true);
+  // Literal <@id> in text with an empty mentions array is still captured.
+  const literal = mapDiscordMessageToCanonical(
+    guildMessage({ content: `hey <@!${OTHER_BOT}> seen?`, mentions: [] }),
+    BOT_ID,
+  );
+  assert.deepEqual(literal.mentioned_user_ids, [OTHER_BOT]);
+});
+
 test("discord: attachment mapping", () => {
   const c = mapDiscordMessageToCanonical(
     guildMessage({
@@ -337,6 +378,148 @@ test("decideEnqueue (core/settings.mjs, server path): bot record never enqueues"
       { sender_id: "607091249920475157", is_dm: false, mentioned_bot: false },
       resolved,
       "607091249920475157",
+      false,
+    ),
+    true,
+  );
+});
+
+test("decideEnqueueCore: addressing filters — @ another bot / reply to someone else (record 59)", () => {
+  const resolved = {
+    who: { replies: "conversational", dms_from: "shared-servers" },
+  };
+  const OWNER = "607091249920475157";
+  const ZERO = "1466464950602957036";
+  const base = {
+    sender_id: OWNER,
+    is_dm: false,
+    mentioned_bot: false,
+  };
+  // Human @s another bot only -> filtered, even in conversational mode.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `hey <@${ZERO}> what do you think?`, mentioned_user_ids: [ZERO] },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    false,
+  );
+  // Human @s this bot -> enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `hey <@${BOT_ID}> seen?`, mentioned_user_ids: [BOT_ID], mentioned_bot: true },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    true,
+  );
+  // Human @s this bot and another bot -> enqueues (addressed to us too).
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, mentioned_user_ids: [BOT_ID, ZERO], mentioned_bot: true },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    true,
+  );
+  // @everyone -> enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, mention_everyone: true, mentioned_bot: true },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    true,
+  );
+  // Human replies to another bot's / someone else's message -> filtered.
+  assert.equal(
+    decideEnqueueCore(
+      {
+        ...base,
+        reply_to: { message_id: "1577885684600143995", sender_id: ZERO, sender_name: "Zero", text: "hi" },
+      },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    false,
+  );
+  // Human replies to this bot's message -> enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      {
+        ...base,
+        reply_to: { message_id: "1577885684600143995", sender_id: BOT_ID, sender_name: "Twelve", text: "hi" },
+        mentioned_bot: true,
+      },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    true,
+  );
+  // Reply to someone else but @ this bot as well -> enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      {
+        ...base,
+        text: `hey <@${BOT_ID}>`,
+        mentioned_user_ids: [BOT_ID],
+        mentioned_bot: true,
+        reply_to: { message_id: "1577885684600143995", sender_id: ZERO, sender_name: "Zero", text: "hi" },
+      },
+      resolved,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    true,
+  );
+  // Plain message, no @ and no reply -> untouched (conversational).
+  assert.equal(decideEnqueueCore({ ...base }, resolved, OWNER, false, BOT_ID), true);
+  // DM reply to your own message -> exempt, enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      {
+        sender_id: OWNER,
+        is_dm: true,
+        reply_to: { message_id: "1577885684600143995", sender_id: OWNER, sender_name: "jokernov", text: "hi" },
+      },
+      resolved,
+      OWNER,
+      true,
+      BOT_ID,
+    ),
+    true,
+  );
+  // Unknown bot identity -> filters fail open (old behaviour).
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, mentioned_user_ids: [ZERO] },
+      resolved,
+      OWNER,
+      false,
+    ),
+    true,
+  );
+  assert.equal(
+    decideEnqueueCore(
+      {
+        ...base,
+        reply_to: { message_id: "1577885684600143995", sender_id: ZERO, sender_name: "Zero", text: "hi" },
+      },
+      resolved,
+      OWNER,
       false,
     ),
     true,

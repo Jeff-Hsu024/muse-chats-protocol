@@ -235,6 +235,8 @@ knows where a message came from before claiming it:
   sender_display_name: "…" | null,
   text: "…",
   mentioned: false,             // was Twelve mentioned / replied to
+  mentioned_user_ids: [],       // explicit @s, digit strings
+  mention_everyone: false,      // @everyone / @here counts as addressed
   reply_to: { message_id, sender_id, sender_name, text } | null,
   attachments: [{ id, filename, content_type, size, url, local_path, downloaded }],
   timestamp: "…"                // ISO string

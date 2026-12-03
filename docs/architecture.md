@@ -56,6 +56,8 @@ native destination when sending:
   sender_display_name: "Joker",
   text: "hello Twelve",
   mentioned: false,               // Twelve was mentioned / addressed
+  mentioned_user_ids: [],         // explicit @s, digit strings
+  mention_everyone: false,        // @everyone / @here counts as addressed
   reply_to: null,                 // { message_id, sender_id, sender_name, text }
   attachments: [],                // [{ id, filename, content_type, size, url, local_path, downloaded }]
   timestamp: "2026-12-03T05:00:00.000Z",
@@ -89,7 +91,14 @@ back to (`placeForMessage`).
    `who.dms_from` against the owner id and the seen-in-guild set
    kept in the queue DB's `meta` table). A bot's @ never counts as
    addressed either (item 2): `mentioned` is only derived from a
-   human sender. Skipped messages are never queued.
+   human sender. The bot's own identity is known at setup
+   (`config.bot_id`, confirmed via `GET /users/@me` on connect)
+   and is passed to the harness, which also filters human guild
+   messages addressed elsewhere (record 59, 2026-12-03): a message
+   that explicitly @s someone else (another bot or person) and not
+   this bot, and a message replying to someone else's message and
+   not @-ing this bot — @everyone still counts as addressed, and
+   DMs are exempt. Skipped messages are never queued.
 4. Accepted messages are inserted as `pending` and archived
    (JSONL, inbound) next to the DB.
 5. The wake hook sees the pending row and wakes the worker. The

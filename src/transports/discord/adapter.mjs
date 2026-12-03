@@ -24,7 +24,8 @@ import {
  * Canonical Message shape (see task contract):
  *   { platform, platform_message_id, channel_id, server_id, is_dm,
  *     sender_id, sender_name, sender_display_name, sender_is_bot,
- *     text, mentioned, reply_to, attachments, timestamp }
+ *     text, mentioned, mentioned_user_ids, mention_everyone,
+ *     reply_to, attachments, timestamp }
  * All ids are STRINGS — Discord snowflakes exceed the JS safe integer,
  * so never Number() them.
  *
@@ -92,8 +93,23 @@ export function mapDiscordMessageToCanonical(msg, botId) {
   const senderIsBot = author.bot === true;
 
   // Mentioned if the content pings the bot (<@id> / <@!id>), if the
-  // mentions array lists the bot, or if this message replies to one
-  // of the bot's own messages — and only when a human sent it.
+  // mentions array lists the bot, if the message @-everyone, or if
+  // this message replies to one of the bot's own messages — and only
+  // when a human sent it.
+  // Explicit mentions are also carried verbatim (mentioned_user_ids)
+  // so the harness can tell "@ me" from "@ another bot": a human
+  // message that @s only someone else is addressed to them, not us.
+  const mentionedUserIds = [];
+  const addMentioned = (id) => {
+    if (id == null) return;
+    const s = String(id);
+    if (s && !mentionedUserIds.includes(s)) mentionedUserIds.push(s);
+  };
+  if (Array.isArray(msg.mentions)) {
+    for (const m of msg.mentions) addMentioned(m?.id);
+  }
+  for (const m of content.matchAll(/<@!?(\d+)>/g)) addMentioned(m[1]);
+  const mentionEveryone = msg.mention_everyone === true;
   let mentioned = false;
   if (botIdStr && !senderIsBot) {
     if (
@@ -105,6 +121,7 @@ export function mapDiscordMessageToCanonical(msg, botId) {
     if (Array.isArray(msg.mentions)) {
       if (msg.mentions.some((m) => String(m.id) === botIdStr)) mentioned = true;
     }
+    if (mentionEveryone) mentioned = true;
     if (referenced?.author && String(referenced.author.id) === botIdStr) {
       mentioned = true;
     }
@@ -123,6 +140,8 @@ export function mapDiscordMessageToCanonical(msg, botId) {
     sender_is_bot: senderIsBot,
     text: content,
     mentioned,
+    mentioned_user_ids: mentionedUserIds,
+    mention_everyone: mentionEveryone,
     reply_to: referenced
       ? {
           message_id: String(referenced.id),

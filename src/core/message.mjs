@@ -45,8 +45,25 @@
  *   (Discord author.bot, also set on webhook authors). Bot senders
  *   never enqueue (item 1) and their @ never counts as addressed
  *   (item 2); defaults to false when absent.
+ * @property {boolean} [mentioned_other_bot] — a human sender
+ *   explicitly @-mentioned a bot other than self (Discord mentions
+ *   entry with bot:true and an id != bot_id). A message that
+ *   addresses another bot is not for self; defaults to false.
+ * @property {boolean} [bot_addressed] — a bot sender @-mentioned
+ *   self or replied to one of self's messages. Only meaningful for
+ *   bot senders; the enqueue gate admits it only when the text is
+ *   substantive (see isGreetingOnly in settings.mjs). Defaults to
+ *   false.
  * @property {string} text
  * @property {boolean} mentioned — Twelve was mentioned / addressed
+ * @property {string[]} [mentioned_user_ids] — explicit user mentions
+ *   in the message (Discord `mentions` + literal `<@id>`s), as digit
+ *   strings. Empty when nobody was @-ed. The harness uses this to
+ *   tell "@ me" from "@ another bot" — see decideEnqueue.
+ * @property {boolean} [mention_everyone] — true when the message
+ *   @-everyone / @-here; that counts as addressed to everyone,
+ *   including this bot, so it never triggers the "@ someone else"
+ *   filter.
  * @property {ReplyTo|null} reply_to
  * @property {Attachment[]} attachments
  * @property {string|null} timestamp — ISO 8601, if the platform gives one
@@ -198,6 +215,18 @@ export function normalizeMessage(partial = {}) {
         ? String(p.message_id)
         : null;
   const replyTo = p.reply_to && typeof p.reply_to === "object" ? p.reply_to : null;
+  // Explicit user mentions: keep the transport's list when present,
+  // else derive it from a raw `mentions` array (Discord shape).
+  let mentionedUserIds = [];
+  if (Array.isArray(p.mentioned_user_ids)) {
+    mentionedUserIds = [...new Set(p.mentioned_user_ids.map((id) => String(id)))];
+  } else if (Array.isArray(p.mentions)) {
+    mentionedUserIds = [
+      ...new Set(
+        p.mentions.map((m) => (m != null && m.id != null ? String(m.id) : null)).filter(Boolean),
+      ),
+    ];
+  }
   return {
     platform: p.platform ?? "discord",
     platform_message_id: platformMessageId,
@@ -218,6 +247,14 @@ export function normalizeMessage(partial = {}) {
       (p.author != null && typeof p.author === "object" && p.author.bot === true),
     text: p.text ?? "",
     mentioned: p.mentioned ?? p.mentioned_bot ?? false,
+    // Harness addressee signals (2026-12-03, Chieh confirmed):
+    // which bot a human addressed, and whether a bot addressed self.
+    // Both default to false; the enqueue gate reads them, and the
+    // queue DB does not persist them (they are ingress-time signals).
+    mentioned_other_bot: p.mentioned_other_bot === true,
+    bot_addressed: p.bot_addressed === true,
+    mentioned_user_ids: mentionedUserIds,
+    mention_everyone: p.mention_everyone === true,
     reply_to: replyTo
       ? {
           message_id: replyTo.message_id != null ? String(replyTo.message_id) : null,

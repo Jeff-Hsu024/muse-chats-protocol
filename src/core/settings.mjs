@@ -44,6 +44,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { safeIdEqual } from "./message.mjs";
+
 export const GUILD_ID = "1354053893012848691";
 export const CHANNEL_ID = "1354053893012848694"; // #一般 in jokernov discord
 export const OWNER_USER_ID = "607091249920475157";
@@ -273,6 +275,32 @@ function chainForPlace(place) {
 }
 
 /**
+ * Explicit user mentions on a record, as digit strings. Prefers the
+ * transport's `mentioned_user_ids` list; falls back to a raw
+ * `mentions` array or literal `<@id>` / `<@!id>` pings in the text.
+ * Empty when nobody was @-ed (or the info was never captured).
+ */
+function mentionedUserIdsOf(record) {
+  const out = [];
+  const add = (id) => {
+    if (id == null) return;
+    const s = String(id);
+    if (s && !out.includes(s)) out.push(s);
+  };
+  if (Array.isArray(record?.mentioned_user_ids)) {
+    for (const id of record.mentioned_user_ids) add(id);
+    return out;
+  }
+  if (Array.isArray(record?.mentions)) {
+    for (const m of record.mentions) add(m?.id);
+  }
+  if (typeof record?.text === "string") {
+    for (const m of record.text.matchAll(/<@!?(\d+)>/g)) add(m[1]);
+  }
+  return out;
+}
+
+/**
  * Pure enqueue decision for one queued record against already-resolved
  * settings. Returns true to enqueue, false to skip.
  *
@@ -295,8 +323,26 @@ function chainForPlace(place) {
  * and a bot's @ never counts as addressed — the when-addressed check
  * below only ever sees human-authored records, because bot records
  * are rejected up front.
+ *
+ * Addressing filters (2026-12-03, Chieh confirmed, record 59):
+ * the bot's own identity is known at setup and passed in as `botId`
+ * (config.bot_id, confirmed via GET /users/@me on connect), and the
+ * harness — this function — applies it to human guild messages:
+ *   - @ someone else: a human message that explicitly @s a user
+ *     (another bot, e.g. @Zero, or another person) and does not @
+ *     this bot, @everyone, or reply to this bot's message is
+ *     addressed to them, not us -> skip.
+ *   - reply to someone else: a human message replying to a message
+ *     whose author is not this bot, and not @-ing this bot or
+ *     @everyone, is addressed to that author -> skip.
+ * Only "@ me" (@self, @everyone, or a reply to one of my messages)
+ * passes. A plain message with no @ and no reply is untouched
+ * (conversational mode still enqueues it). DMs are exempt: a DM is
+ * addressed to this bot by definition, so replying to your own
+ * message in a DM still enqueues. When `botId` is unknown the
+ * filters cannot tell who "me" is and fail open (no filtering).
  */
-export function decideEnqueue(record, settings, ownerId, seenInGuild) {
+export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
   if (!record || typeof record !== "object") return false;
   // Item 1: drop bot senders (other agents' bots, webhook authors —
   // Discord sets author.bot on both). Checked before every settings
@@ -326,6 +372,31 @@ export function decideEnqueue(record, settings, ownerId, seenInGuild) {
     }
     // A DM counts as addressed, so when-addressed passes here.
     return true;
+  }
+  // Addressing filters (guild only, botId known — see the doc above).
+  // A message is addressed to this bot when it @s this bot, @s
+  // everyone, replies to one of this bot's messages, or carries the
+  // adapter's mentioned flag for this bot.
+  if (botId != null) {
+    const selfId = String(botId);
+    const mentionedIds = mentionedUserIdsOf(record);
+    const mentionEveryone = record.mention_everyone === true;
+    const replyToSender =
+      record.reply_to?.sender_id != null ? String(record.reply_to.sender_id) : null;
+    const addressedToSelf =
+      mentionEveryone ||
+      mentionedIds.includes(selfId) ||
+      replyToSender === selfId ||
+      record.mentioned === true ||
+      record.mentioned_bot === true;
+    // @ someone else (and nobody else addressed to us).
+    if (mentionedIds.length > 0 && !mentionedIds.includes(selfId) && !addressedToSelf) {
+      return false;
+    }
+    // Reply to someone else's message (and not addressed to us).
+    if (replyToSender !== null && replyToSender !== selfId && !addressedToSelf) {
+      return false;
+    }
   }
   if (replies === "when-addressed") return record.mentioned_bot === true;
   return true;

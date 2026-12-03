@@ -553,6 +553,81 @@ test("server: MESSAGE_CREATE flows to the queue; bot senders blocked", async () 
   }
 });
 
+test("server: addressing filters — @ another bot / reply to someone else never queue (record 59)", async () => {
+  const gw = new MockGateway();
+  await gw.listen();
+  const home = tempHome();
+  fs.writeFileSync(path.join(home, "bot_token.txt"), "fake-token");
+  writeLiveSettings(home);
+  writeStagingConfig(home, {
+    transports: { discord: { enabled: true, gateway_url: gw.url } },
+  });
+  const savedEnv = process.env.DISCORD_BOT_TOKEN;
+  delete process.env.DISCORD_BOT_TOKEN;
+  const ctx = await createServer({ home });
+  await new Promise((r) => ctx.httpServer.listen(0, "127.0.0.1", r));
+  const port = ctx.httpServer.address().port;
+  const ZERO_ID = "1466464950602957036";
+  try {
+    const discord = ctx.transports.get("discord");
+    await waitFor(() => discord.isGatewayConnected(), 5000);
+    const conn = gw.connections[0];
+
+    // Human @s another bot only -> not queued.
+    gw.dispatch(
+      conn,
+      "MESSAGE_CREATE",
+      guildMessage({
+        id: "1577907410948071540",
+        content: `hey <@${ZERO_ID}> what do you think?`,
+        mentions: [{ id: ZERO_ID, username: "Zero", bot: true }],
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    let pending = await apiGet(port, "pending?limit=100");
+    assert.equal(pending.length, 0, "@ another bot must not enqueue");
+
+    // Human replies to another bot's message -> not queued.
+    gw.dispatch(
+      conn,
+      "MESSAGE_CREATE",
+      guildMessage({
+        id: "1577907410948071541",
+        content: "agreed",
+        referenced_message: {
+          id: "1577885684600143995",
+          author: { id: ZERO_ID, username: "Zero" },
+          content: "hi",
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    pending = await apiGet(port, "pending?limit=100");
+    assert.equal(pending.length, 0, "reply to someone else must not enqueue");
+
+    // Human @s this bot -> queued (control: the filters did not break @ me).
+    gw.dispatch(
+      conn,
+      "MESSAGE_CREATE",
+      guildMessage({
+        id: "1577907410948071542",
+        content: `hey <@${BOT_ID}> seen?`,
+        mentions: [{ id: BOT_ID, username: "Twelve", bot: true }],
+      }),
+    );
+    pending = await waitFor(async () => {
+      const rows = await apiGet(port, "pending?limit=100");
+      return rows.length === 1 ? rows : null;
+    });
+    assert.equal(pending[0].mentioned, true);
+  } finally {
+    ctx.close();
+    if (savedEnv === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = savedEnv;
+    await gw.close();
+  }
+});
+
 test("server: no token — API up, discord waits", async () => {
   const home = tempHome();
   writeStagingConfig(home, { transports: { discord: { enabled: true } } });

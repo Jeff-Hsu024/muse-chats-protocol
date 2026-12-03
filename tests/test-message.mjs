@@ -211,5 +211,31 @@ check(
     normalizeMessage({ sender_id: SENDER, text: "hi" }).sender_is_bot === false,
 );
 
-console.log(`\ntest-message: ${pass}/13 PASS, ${fail} FAIL`);
+// 14. normalizeMessage carries explicit mentions / @everyone, defaults empty.
+{
+  const m = normalizeMessage({
+    sender_id: SENDER,
+    text: "hi",
+    mentioned_user_ids: ["1466464950602957036", "1466464950602957036"],
+    mention_everyone: true,
+  });
+  check(
+    "14 normalizeMessage carries mentioned_user_ids / mention_everyone",
+    Array.isArray(m.mentioned_user_ids) &&
+      m.mentioned_user_ids.length === 1 &&
+      m.mentioned_user_ids[0] === "1466464950602957036" &&
+      m.mention_everyone === true,
+    JSON.stringify(m),
+  );
+  const d = normalizeMessage({ sender_id: SENDER, text: "hi" });
+  check(
+    "14b normalizeMessage defaults mentions empty",
+    Array.isArray(d.mentioned_user_ids) &&
+      d.mentioned_user_ids.length === 0 &&
+      d.mention_everyone === false,
+    JSON.stringify(d),
+  );
+}
+
+console.log(`\ntest-message: ${pass}/15 PASS, ${fail} FAIL`);
 process.exit(fail ? 1 : 0);

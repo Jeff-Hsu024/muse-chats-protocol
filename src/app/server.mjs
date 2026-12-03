@@ -432,7 +432,11 @@ export async function createServer(options = {}) {
   const archiveDir = path.join(dbDir, "archive");
   const attachmentsDir = path.join(dbDir, "attachments");
   const ownerId = config.owner_user_id || null;
-  const botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
+  // Own bot identity, known at setup: config.bot_id first, then
+  // confirmed by the Discord transport's GET /users/@me in
+  // connect() below (the harness reads this same variable, so the
+  // addressing filters always use the confirmed identity).
+  let botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
   const queueConfig = loadQueueConfig(config);
 
   // Startup compact (log what it deleted; never fatal).
@@ -477,12 +481,16 @@ export async function createServer(options = {}) {
       mentioned_bot: msg.mentioned === true,
       status: "pending",
     };
-    // Settings enforcement, fresh from disk every time.
+    // Settings enforcement, fresh from disk every time. The bot's
+    // own identity (config.bot_id, confirmed via GET /users/@me at
+    // setup) is handed to the harness so the addressing filters in
+    // decideEnqueue can tell "@ me" from "@ another bot" and a
+    // reply to me from a reply to someone else.
     const loaded = loadSettings(settingsPath);
     const resolved = resolveSettings(placeForRecord(record), loaded);
     const seenSet = getSeenGuildSenders(db);
     const seenInGuild = msg.sender_id != null && seenSet.has(String(msg.sender_id));
-    if (!decideEnqueue(record, resolved, ownerId, seenInGuild)) {
+    if (!decideEnqueue(record, resolved, ownerId, seenInGuild, botId)) {
       return null;
     }
     const inserted = insertRecord(db, record);
@@ -557,7 +565,11 @@ export async function createServer(options = {}) {
       }
     });
     try {
-      await transport.connect();
+      const me = await transport.connect();
+      // Confirm our own identity at setup: the transport returns
+      // GET /users/@me (Discord) when it has one, and the harness
+      // uses the confirmed id from then on.
+      if (platform === "discord" && me?.id != null) botId = String(me.id);
     } catch (err) {
       log(`transport ${platform} failed to connect: ${err.message}; continuing without it`);
       continue;
