@@ -88,8 +88,8 @@ npm start                            # HTTP API on config.api_port (29302)
 ```
 
 The Discord bot token comes from the user's Secure Vault
-(`custom.discord` connector credential, stored as the full
-`Bot <token>` header value). Muse never pastes, prints, or
+(`custom.discord` connector credential, stored as the raw token;
+the `Bot ` scheme is added in code). Muse never pastes, prints, or
 logs it, and never extracts it from the vault into a file.
 At startup the Gateway must obtain the token from that vault
 credential (via the connector's surrogate mechanism), never
@@ -128,8 +128,8 @@ hook wake limit), `wake.poll_interval_secs`, and:
 ```
 
 Only enabled transports are started. Discord reads its token
-from the Secure Vault credential (`custom.discord`, full
-`Bot <token>` header value); if it is enabled but no token is
+from the Secure Vault credential (`custom.discord`, raw token;
+the `Bot ` scheme is added in code); if it is enabled but no token is
 found, the server logs a warning and continues without Discord —
 it never exits for that. `settings.json` next to `config.json`
 holds the per-place reply settings (see `src/core/settings.mjs`).
@@ -289,9 +289,9 @@ next extraction steps.
 ## Security
 
 - The bot token comes from the Secure Vault (`custom.discord`,
-  full `Bot <token>` header value), stripped of any `Bot ` prefix
-  on read, and added back only in the `Authorization` header. It
-  is never logged, printed, or returned by any endpoint.
+  raw token), stripped of any `Bot ` prefix on read, and added
+  back only in the `Authorization` header. It is never logged,
+  printed, or returned by any endpoint.
 - The bridge token guards the HTTP API via a timing-safe compare;
   failures are indistinguishable from unknown paths (uniform 404).
 - `settings.json` changes only via the settings CLI, never from a
