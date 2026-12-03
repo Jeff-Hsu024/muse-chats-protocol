@@ -15,6 +15,10 @@
  *   P6 --since filters older entries out
  *   P7 --out writes the digest to a file; stdout stays clean
  *   P8 buildDigest unit shape: stats count inbound + dropped
+ *   P9 a later status/ack entry never replaces a valid proposal;
+ *      duplicate message ids are counted once (first wins)
+ *   P10 round boundaries: --until and --after-message keep
+ *       unrelated rounds apart
  *
  * Run: node tests/test-collect-proposals.mjs (from the repo root).
  */
@@ -25,7 +29,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { buildDigest } from "../scripts/collect-proposals.mjs";
+import { buildDigest, isProposalText } from "../scripts/collect-proposals.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(REPO, "scripts", "collect-proposals.mjs");
@@ -93,7 +97,7 @@ function runCollector(extraArgs = []) {
   );
 }
 
-console.log("collect-proposals tests (8)");
+console.log("collect-proposals tests (12)");
 
 const r = runCollector();
 const out = r.stdout || "";
@@ -144,6 +148,53 @@ check("P5 owner split into the owner section with their latest entry",
     JSON.stringify(d.stats));
 }
 
-console.log(`\ntest-collect-proposals: PASS ${pass}/8  FAIL ${fail}`);
+// P9: a later status/ack never replaces a valid proposal, and a
+// duplicate message id is counted once.
+{
+  const entries = [
+    JSON.parse(entry("2026-12-03T02:00:00.000Z", ALICE, "Alice", "問題：Alice 的提案。做法：這樣。驗收：那樣。", "2001")),
+    JSON.parse(entry("2026-12-03T02:05:00.000Z", BOB, "Bob", "問題：Bob 的提案。做法：如此。驗收：如彼。", "2002")),
+    // Alice's later status chatter (short, no proposal marker).
+    JSON.parse(entry("2026-12-03T02:10:00.000Z", ALICE, "Alice", "我先去忙別的", "2003")),
+    // Duplicate redelivery of Alice's proposal (same message id).
+    JSON.parse(entry("2026-12-03T02:12:00.000Z", ALICE, "Alice", "問題：Alice 的提案。做法：這樣。驗收：那樣。", "2001")),
+    // A sender with only status chatter contributes nothing.
+    JSON.parse(entry("2026-12-03T02:15:00.000Z", CAROL, "Carol", "我先去忙別的", "2004")),
+  ];
+  const d = buildDigest(entries, { ownerId: OWNER });
+  check("P9 later status/ack does not replace a proposal; duplicates counted once",
+    d.proposals.length === 2 &&
+      d.proposals.some((p) => p.sender_name === "Alice" && p.message_id === "2001" && p.text.includes("Alice 的提案")) &&
+      d.proposals.some((p) => p.sender_name === "Bob") &&
+      !d.proposals.some((p) => p.sender_name === "Carol") &&
+      d.stats.droppedStatus === 2 && d.stats.deduped === 1,
+    JSON.stringify(d.stats));
+  check("P9b isProposalText: substantive vs status/ack",
+    isProposalText("問題：改。做法：如此。驗收：如彼。") === true &&
+      isProposalText("改用 targeted SQL 取代 loadState") === true &&
+      isProposalText("我先去忙別的") === false &&
+      isProposalText("收到，謝謝") === false &&
+      isProposalText("") === false);
+}
+
+// P10: round boundaries keep unrelated rounds apart.
+{
+  // --until 01:12 keeps Bob (01:05) + Alice's old proposal (01:00)
+  // + owner's 01:10 instruction; Alice's 01:15 proposal is out.
+  const rUntil = runCollector(["--until", "2026-12-03T01:12:00.000Z"]);
+  const oUntil = rUntil.stdout || "";
+  check("P10a --until bounds the round (later proposal excluded)",
+    rUntil.status === 0 && oUntil.includes("Bob 的提案") && oUntil.includes("問題：舊提案") && !oUntil.includes("新提案（取代舊的）"),
+    `exit=${rUntil.status}`);
+  // --after-message 1004 (Alice's new proposal): only entries after
+  // it remain — no proposals, owner still shows their 01:35 line.
+  const rAfter = runCollector(["--after-message", "1004"]);
+  const oAfter = rAfter.stdout || "";
+  check("P10b --after-message bounds the round (earlier proposals excluded)",
+    rAfter.status === 0 && !oAfter.includes("Bob 的提案") && !oAfter.includes("新提案") && oAfter.includes("彙整後我一次確認"),
+    `exit=${rAfter.status}`);
+}
+
+console.log(`\ntest-collect-proposals: PASS ${pass}/12  FAIL ${fail}`);
 if (failures.length) console.log(`failures: ${failures.join("; ")}`);
 process.exitCode = fail === 0 ? 0 : 1;

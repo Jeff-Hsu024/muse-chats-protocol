@@ -28,10 +28,14 @@
  * started (disabled in config, or connect() failed) answers 503.
  *
  * Ingress: each started transport's onMessage handler feeds
- * enqueueMessage(), which applies the settings layer
- * (decideEnqueue) and the seen-in-guild set kept in the queue DB's
- * meta table, exactly like the live Gateway. Own messages from the
- * bot itself are never queued (discord only: sender_id === bot_id).
+ * enqueueMessage(), which first archives the message when it is
+ * in a configured collaboration channel (observation, issue #1 —
+ * peer bot proposals and human instructions to another agent
+ * stay observable without waking this bot), then applies the
+ * settings layer (decideEnqueue) and the seen-in-guild set kept
+ * in the queue DB's meta table, exactly like the live Gateway.
+ * Own messages from the bot itself are never queued (discord
+ * only: sender_id === bot_id).
  *
  * Queue access here uses TARGETED SQL via the queue.mjs helpers
  * (claimPending / getRecordById / updateRecord / queueCounts /
@@ -237,6 +241,35 @@ function archiveAppend(archiveDir, channel, entry) {
   } catch (err) {
     log(`archive write failed: channel=${channel} error=${err.message}`);
   }
+}
+
+/**
+ * Read every message_id already archived for one channel.
+ * Used to seed the observation dedupe set (issue #1) so a
+ * redelivered message is never archived twice, even across
+ * restarts. Bad lines are skipped; a missing file means none.
+ */
+function archiveMessageIds(archiveDir, channel) {
+  const ids = new Set();
+  try {
+    const raw = fs.readFileSync(path.join(archiveDir, `${channel}.jsonl`), "utf-8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (e?.message_id != null && e?.platform != null) {
+          ids.add(`${e.platform}:${e.message_id}`);
+        } else if (e?.message_id != null) {
+          ids.add(`discord:${e.message_id}`);
+        }
+      } catch {
+        /* skip bad line */
+      }
+    }
+  } catch {
+    /* no archive file yet */
+  }
+  return ids;
 }
 
 function archiveReadTail(archiveDir, channel, limit) {
@@ -445,6 +478,36 @@ export async function createServer(options = {}) {
   // addressing filters always use the confirmed identity).
   let botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
   const queueConfig = loadQueueConfig(config);
+  // Collaboration channels (issue #1): guild channels whose
+  // messages are OBSERVED (archived) even when they never wake
+  // this bot — peer bot proposals, human instructions addressed
+  // to another agent. Opt-in only, from config.json
+  // `collaboration_channels` (array of channel-id strings); an
+  // unconfigured channel is never newly archived, and DMs are
+  // never observed. Default: none.
+  const collaborationChannels = new Set(
+    (Array.isArray(config.collaboration_channels) ? config.collaboration_channels : [])
+      .map((c) => (c != null ? String(c) : ""))
+      .filter((c) => /^\d+$/.test(c)),
+  );
+  // Observation dedupe (issue #1): platform + native message id,
+  // per channel, seeded from the archive file on first use so a
+  // redelivery is never archived twice, even across restarts.
+  const observedByChannel = new Map();
+  function archiveInbound(entry) {
+    if (!entry?.channel_id || entry?.message_id == null) return false;
+    const platform = entry.platform || "discord";
+    const key = `${platform}:${entry.message_id}`;
+    let seen = observedByChannel.get(entry.channel_id);
+    if (!seen) {
+      seen = archiveMessageIds(archiveDir, entry.channel_id);
+      observedByChannel.set(entry.channel_id, seen);
+    }
+    if (seen.has(key)) return false;
+    seen.add(key);
+    archiveAppend(archiveDir, entry.channel_id, entry);
+    return true;
+  }
   // Version/commit for the startup log and /status; never fatal when
   // unavailable (live copies have no .git — see version.mjs).
   const versionInfo = getVersionInfo(home);
@@ -467,8 +530,46 @@ export async function createServer(options = {}) {
   function enqueueMessage(canonical) {
     const msg = normalizeMessage(canonical || {});
     const platform = msg.platform || "discord";
+    const messageId = msg.platform_message_id;
+    // Issue #1 — observation BEFORE wake eligibility: in a
+    // configured collaboration channel, archive the message first
+    // so peer bot proposals and human instructions addressed to
+    // another agent stay observable (collect-proposals) without
+    // entering the pending queue or waking this bot. Own messages
+    // are never observed (they are outbound echoes, archived as
+    // "out" when sent), DMs and unconfigured channels are never
+    // newly archived. Dedupe is by platform + native message id.
+    const isOwn = platform === "discord" && botId && safeIdEqual(msg.sender_id, botId);
+    if (
+      !msg.is_dm &&
+      msg.channel_id != null &&
+      collaborationChannels.has(String(msg.channel_id)) &&
+      !isOwn &&
+      messageId
+    ) {
+      archiveInbound({
+        ts: msg.timestamp,
+        direction: "in",
+        channel_id: msg.channel_id,
+        guild_id: msg.server_id,
+        platform,
+        is_dm: false,
+        record_id: null,
+        message_id: messageId,
+        sender_id: msg.sender_id,
+        sender_name: msg.sender_name,
+        text: msg.text,
+        mentioned_bot: msg.mentioned === true,
+        mentioned_user_ids: msg.mentioned_user_ids ?? [],
+        mention_everyone: msg.mention_everyone === true,
+        reply_to: msg.reply_to,
+        attachments: msg.attachments,
+        sender_is_bot: msg.sender_is_bot === true,
+        observed: true,
+      });
+    }
     // Never queue the bot's own messages (discord only).
-    if (platform === "discord" && botId && safeIdEqual(msg.sender_id, botId)) {
+    if (isOwn) {
       return null;
     }
     // Item 1: never queue another bot's messages (other agents' bots,
@@ -477,7 +578,6 @@ export async function createServer(options = {}) {
     if (msg.sender_is_bot === true) {
       return null;
     }
-    const messageId = msg.platform_message_id;
     if (messageId) {
       const dup = db
         .prepare("SELECT * FROM messages WHERE message_id = ? AND platform = ?")
@@ -514,7 +614,10 @@ export async function createServer(options = {}) {
       if (messageId) setMeta(db, "last_message_id", messageId);
     }
     if (!msg.is_dm && msg.sender_id) addSeenGuildSender(db, msg.sender_id);
-    archiveAppend(archiveDir, record.channel_id, {
+    // Queued messages are archived through the same dedupe as
+    // observation (issue #1): a message already observed in a
+    // collaboration channel is not archived a second time.
+    archiveInbound({
       ts: record.timestamp,
       direction: "in",
       channel_id: record.channel_id,
@@ -527,8 +630,11 @@ export async function createServer(options = {}) {
       sender_name: record.sender_name,
       text: record.text,
       mentioned_bot: record.mentioned_bot,
+      mentioned_user_ids: msg.mentioned_user_ids ?? [],
+      mention_everyone: msg.mention_everyone === true,
       reply_to: record.reply_to,
       attachments: record.attachments,
+      sender_is_bot: msg.sender_is_bot === true,
     });
     // Attachments download after the insert (legacy ordering), then
     // the stored attachments are updated in place. Fire-and-forget:
@@ -1089,6 +1195,7 @@ export async function createServer(options = {}) {
     settingsPath,
     archiveDir,
     versionInfo,
+    collaborationChannels: [...collaborationChannels],
     enqueueMessage,
     close,
   };

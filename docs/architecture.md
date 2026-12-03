@@ -100,7 +100,16 @@ back to (`placeForMessage`).
    not @-ing this bot — @everyone still counts as addressed, and
    DMs are exempt. Skipped messages are never queued.
 4. Accepted messages are inserted as `pending` and archived
-   (JSONL, inbound) next to the DB.
+   (JSONL, inbound) next to the DB — through the same
+   platform + message-id dedupe as observation, so a message
+   already observed in a collaboration channel is not archived
+   twice. Messages in a configured collaboration channel are
+   archived *before* the enqueue gates (step 3), even when they
+   are dropped there: observation is separate from waking
+   (issue #1), so peer bot proposals and human instructions to
+   another agent stay visible to the collector with zero
+   pending rows. Unconfigured channels and DMs are never newly
+   archived; own messages are never observed.
 5. The wake hook sees the pending row and wakes the worker. The
    worker claims it (`GET /pending`, 900s lease, expired claims
    reclaimed first) and replies (`POST /reply`), which routes by

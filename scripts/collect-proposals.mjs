@@ -23,12 +23,23 @@
  *     outbound messages are not proposals;
  *   - greeting/ack-only texts are dropped (isGreetingOnly) —
  *     「收到」is not a proposal;
- *   - per sender, only the LATEST remaining entry is kept: one
- *     proposal per person per round, the newest supersedes;
+ *   - a later short status/ack ("我先去忙別的", "ok done")
+ *     never replaces a valid proposal: only substantive entries
+ *     count as proposals (isProposalText), and status/ack entries
+ *     are dropped instead of superseding;
+ *   - duplicate archive entries for the same platform + native
+ *     message id are counted once (first occurrence wins);
+ *   - per sender, only the LATEST remaining proposal is kept:
+ *     one proposal per person per round, the newest supersedes;
  *   - the owner (when known) is not a proposer: their latest
  *     entry is shown separately as the instruction/confirmation
  *     section;
  *   - groups are ordered by proposal time, oldest first.
+ * Round boundaries: a digest covers one round. Bound it with
+ * --since/--until (ISO 8601 time window) or with
+ * --after-message/--before-message (archive message ids, in
+ * file order) so unrelated rounds never mix; the time window is
+ * the documented fallback when no explicit boundary is given.
  *
  * Usage:
  *   node scripts/collect-proposals.mjs --channel <channel_id>
@@ -38,6 +49,11 @@
  *                             config.json next to the archive
  *                             dir's parent, when present
  *     [--since <ISO 8601>]    only entries at/after this time
+ *     [--until <ISO 8601>]    only entries before this time
+ *     [--after-message <id>]  only entries after this archived
+ *                             message id (round start, file order)
+ *     [--before-message <id>] only entries before this archived
+ *                             message id (round end, file order)
  *     [--out <file>]          write the digest there instead of
  *                             stdout
  *
@@ -52,7 +68,7 @@ import { pathToFileURL } from "node:url";
 import { isGreetingOnly } from "../src/core/settings.mjs";
 
 export function parseArgs(argv) {
-  const out = { channel: null, archiveDir: null, ownerId: null, since: null, outFile: null };
+  const out = { channel: null, archiveDir: null, ownerId: null, since: null, until: null, afterMessageId: null, beforeMessageId: null, outFile: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -63,6 +79,9 @@ export function parseArgs(argv) {
     else if (a === "--archive-dir") out.archiveDir = next();
     else if (a === "--owner-id") out.ownerId = next();
     else if (a === "--since") out.since = next();
+    else if (a === "--until") out.until = next();
+    else if (a === "--after-message") out.afterMessageId = next();
+    else if (a === "--before-message") out.beforeMessageId = next();
     else if (a === "--out") out.outFile = next();
     else if (a === "--help" || a === "-h") out.help = true;
     else throw new Error(`unknown argument: ${a}`);
@@ -118,53 +137,124 @@ function entryTime(e) {
   return Number.isFinite(t) ? t : 0;
 }
 
+// Proposal markers from the consensus format （問題／做法／驗收）
+// and its English equivalents.
+const PROPOSAL_MARKERS = [
+  "問題", "做法", "驗收", "改善", "建議", "提案", "目標",
+  "proposal", "plan", "approach", "acceptance",
+];
+
+/**
+ * True when a text is a substantive proposal, not short
+ * status/ack chatter. A later status/ack ("我先去忙別的",
+ * "ok done") must never replace a valid proposal, so the
+ * digest only ever keeps proposal texts per sender. A text
+ * counts when it is not greeting-only and is long enough
+ * (>= 20 chars), multi-line, or carries a proposal marker.
+ * Short one-liners without a marker are status/ack, not a
+ * proposal — the consensus proposal format （問題／做法／驗收）
+ * is inherently longer. Exported for tests.
+ */
+export function isProposalText(text) {
+  if (typeof text !== "string") return false;
+  const t = text.trim();
+  if (!t || isGreetingOnly(t)) return false;
+  if ([...t].length >= 20) return true;
+  if (t.includes("\n")) return true;
+  const lower = t.toLowerCase();
+  return PROPOSAL_MARKERS.some((m) => lower.includes(m.toLowerCase()));
+}
+
 /**
  * Reduce raw archive entries to the digest model:
  * { proposals: [{sender_id, sender_name, ts, message_id, text}],
  *   owner: same shape | null,
- *   stats: { inbound, droppedGreeting, senders } }
+ *   stats: { inbound, droppedGreeting, droppedStatus, deduped,
+ *            senders } }
+ * Options: ownerId, since, until (ISO 8601), afterMessageId,
+ * beforeMessageId (archive order boundaries for a round).
  * Pure — exported for tests.
  */
-export function buildDigest(entries, { ownerId = null, since = null } = {}) {
+export function buildDigest(entries, { ownerId = null, since = null, until = null, afterMessageId = null, beforeMessageId = null } = {}) {
   const sinceMs = since ? Date.parse(since) : null;
+  const untilMs = until ? Date.parse(until) : null;
   let inbound = 0;
   let droppedGreeting = 0;
+  let droppedStatus = 0;
+  let deduped = 0;
+  const seenMessageIds = new Set();
   const latestBySender = new Map();
-  for (const e of entries) {
-    if (!e || e.direction !== "in") continue;
-    if (sinceMs !== null && entryTime(e) < sinceMs) continue;
+  const latestOwner = new Map();
+  // Round boundaries by archive order: only entries strictly
+  // after afterMessageId and strictly before beforeMessageId.
+  let startIdx = -1;
+  let endIdx = Number.POSITIVE_INFINITY;
+  if (afterMessageId != null || beforeMessageId != null) {
+    entries.forEach((e, i) => {
+      const mid = e?.message_id != null ? String(e.message_id) : null;
+      if (afterMessageId != null && mid === String(afterMessageId)) startIdx = i;
+      if (beforeMessageId != null && mid === String(beforeMessageId) && endIdx === Number.POSITIVE_INFINITY) endIdx = i;
+    });
+  }
+  entries.forEach((e, idx) => {
+    if (!e || e.direction !== "in") return;
+    if (idx <= startIdx || idx >= endIdx) return;
+    if (sinceMs !== null && entryTime(e) < sinceMs) return;
+    if (untilMs !== null && entryTime(e) >= untilMs) return;
+    // Dedupe by platform + native message id (first wins).
+    const mid = e.message_id != null ? String(e.message_id) : null;
+    const key = mid === null ? null : `${e.platform ?? "discord"}:${mid}`;
+    if (key !== null) {
+      if (seenMessageIds.has(key)) {
+        deduped++;
+        return;
+      }
+      seenMessageIds.add(key);
+    }
     inbound++;
     const text = typeof e.text === "string" ? e.text : "";
     if (!text.trim() || isGreetingOnly(text)) {
       droppedGreeting++;
-      continue;
+      return;
     }
     const senderId = e.sender_id != null ? String(e.sender_id) : null;
-    const key = senderId ?? `name:${e.sender_name ?? "unknown"}`;
-    const prev = latestBySender.get(key);
-    if (!prev || entryTime(e) >= entryTime(prev)) {
-      latestBySender.set(key, {
-        sender_id: senderId,
-        sender_name: e.sender_name ?? null,
-        ts: e.ts ?? e.timestamp ?? null,
-        message_id: e.message_id != null ? String(e.message_id) : null,
-        text,
-      });
+    const key2 = senderId ?? `name:${e.sender_name ?? "unknown"}`;
+    const item = {
+      sender_id: senderId,
+      sender_name: e.sender_name ?? null,
+      ts: e.ts ?? e.timestamp ?? null,
+      message_id: mid,
+      text,
+    };
+    // The owner section is instruction/confirmation, not a
+    // proposal: their latest non-greeting entry is kept as-is.
+    if (ownerId !== null && senderId === String(ownerId)) {
+      const prev = latestOwner.get(key2);
+      if (!prev || entryTime(e) >= entryTime(prev)) latestOwner.set(key2, item);
+      return;
     }
-  }
-  const all = [...latestBySender.values()].sort(
+    // Proposals only: a later status/ack entry never supersedes
+    // (or creates) a proposal.
+    if (!isProposalText(text)) {
+      droppedStatus++;
+      return;
+    }
+    const prev = latestBySender.get(key2);
+    if (!prev || entryTime(e) >= entryTime(prev)) {
+      latestBySender.set(key2, item);
+    }
+  });
+  const proposals = [...latestBySender.values()].sort(
     (a, b) => entryTime(a) - entryTime(b),
   );
-  let owner = null;
-  const proposals = [];
-  for (const p of all) {
-    if (ownerId !== null && p.sender_id === String(ownerId)) owner = p;
-    else proposals.push(p);
-  }
+  const ownerEntries = [...latestOwner.values()].sort(
+    (a, b) => entryTime(a) - entryTime(b),
+  );
+  const owner = ownerEntries.length ? ownerEntries[ownerEntries.length - 1] : null;
   return {
     proposals,
     owner,
-    stats: { inbound, droppedGreeting, senders: proposals.length },
+    stats: { inbound, droppedGreeting, droppedStatus, deduped, senders: proposals.length },
   };
 }
 
@@ -175,7 +265,7 @@ export function renderDigest(digest, { channel, sourceFile, generatedAt }) {
   lines.push(`- 產生時間：${generatedAt}`);
   lines.push(`- 來源：${sourceFile}`);
   lines.push(
-    `- 統計：inbound ${digest.stats.inbound} 則，問候/確認類略過 ${digest.stats.droppedGreeting} 則，提案者 ${digest.stats.senders} 人（每人保留最新一則）`,
+    `- 統計：inbound ${digest.stats.inbound} 則，問候/確認類略過 ${digest.stats.droppedGreeting} 則，狀態類略過 ${digest.stats.droppedStatus ?? 0} 則，重複略過 ${digest.stats.deduped ?? 0} 則，提案者 ${digest.stats.senders} 人（每人保留最新一則）`,
   );
   lines.push("");
   if (digest.proposals.length === 0) {
@@ -209,6 +299,9 @@ function usage() {
     "  --archive-dir <dir>   archive JSONL directory (default: $GATEWAY_HOME/archive)",
     "  --owner-id <user_id>  split this sender into the owner section",
     "  --since <ISO 8601>    only entries at/after this time",
+    "  --until <ISO 8601>    only entries before this time",
+    "  --after-message <id>  only entries after this archived message id (round start)",
+    "  --before-message <id> only entries before this archived message id (round end)",
     "  --out <file>          write the digest to a file instead of stdout",
   ].join("\n");
 }
@@ -235,7 +328,13 @@ function main(argv) {
   const file = path.join(archiveDir, `${args.channel}.jsonl`);
   const ownerId = args.ownerId ?? readOwnerIdFromConfig(archiveDir);
   const entries = readArchiveEntries(file);
-  const digest = buildDigest(entries, { ownerId, since: args.since });
+  const digest = buildDigest(entries, {
+    ownerId,
+    since: args.since,
+    until: args.until,
+    afterMessageId: args.afterMessageId,
+    beforeMessageId: args.beforeMessageId,
+  });
   const md = renderDigest(digest, {
     channel: args.channel,
     sourceFile: file,

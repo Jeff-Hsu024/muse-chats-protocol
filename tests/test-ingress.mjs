@@ -23,6 +23,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { createDiscordTransport } from "../src/transports/discord/adapter.mjs";
 import { createServer } from "../src/app/server.mjs";
@@ -626,6 +628,121 @@ test("server: addressing filters — @ another bot / reply to someone else never
       return rows.length === 1 ? rows : null;
     });
     assert.equal(pending[0].mentioned, true);
+  } finally {
+    ctx.close();
+    if (savedEnv === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = savedEnv;
+    await gw.close();
+  }
+});
+
+test("server: observation archives peer bot proposals without queueing (issue #1)", async () => {
+  const DISCUSSION = "1577963915579756554";
+  const ZERO_ID = "1466464950602957036";
+  const RULER_ID = "1577952098929348719";
+  const gw = new MockGateway();
+  await gw.listen();
+  const home = tempHome();
+  fs.writeFileSync(path.join(home, "bot_token.txt"), "fake-token");
+  writeLiveSettings(home);
+  writeStagingConfig(home, {
+    transports: { discord: { enabled: true, gateway_url: gw.url } },
+    collaboration_channels: [DISCUSSION],
+  });
+  const savedEnv = process.env.DISCORD_BOT_TOKEN;
+  delete process.env.DISCORD_BOT_TOKEN;
+  const ctx = await createServer({ home });
+  await new Promise((r) => ctx.httpServer.listen(0, "127.0.0.1", r));
+  const port = ctx.httpServer.address().port;
+  try {
+    const discord = ctx.transports.get("discord");
+    await waitFor(() => discord.isGatewayConnected(), 5000);
+    const conn = gw.connections[0];
+    const botProposal = (id, authorId, name, text) =>
+      guildMessage({
+        id,
+        channel_id: DISCUSSION,
+        content: text,
+        author: { id: authorId, username: name, bot: true },
+        mentions: [],
+      });
+
+    // Two peer bot proposals in the configured channel.
+    gw.dispatch(conn, "MESSAGE_CREATE", botProposal(
+      "1577907410948071550", ZERO_ID, "Zero",
+      "問題：喚醒延遲。做法：縮短 worker 啟動。驗收：回覆在 10 秒內。",
+    ));
+    gw.dispatch(conn, "MESSAGE_CREATE", botProposal(
+      "1577907410948071551", RULER_ID, "Ruler",
+      "問題：回覆可觀測性。做法：回傳全部 chunk id。驗收：多段回覆可確認發完。",
+    ));
+    // Human instruction addressed to another agent (owner @ Ruler).
+    gw.dispatch(conn, "MESSAGE_CREATE", guildMessage({
+      id: "1577907410948071552",
+      channel_id: DISCUSSION,
+      content: `<@${RULER_ID}> 請彙整以上提案：問題是喚醒延遲與可觀測性，做法如各提案所寫，驗收後一次確認。`,
+      mentions: [{ id: RULER_ID, username: "Ruler", bot: true }],
+    }));
+    // Duplicate delivery of Zero's proposal + own outbound echo.
+    gw.dispatch(conn, "MESSAGE_CREATE", botProposal(
+      "1577907410948071550", ZERO_ID, "Zero",
+      "問題：喚醒延遲。做法：縮短 worker 啟動。驗收：回覆在 10 秒內。",
+    ));
+    gw.dispatch(conn, "MESSAGE_CREATE", guildMessage({
+      id: "1577907410948071553",
+      channel_id: DISCUSSION,
+      content: "問題：我的提案。做法：如此。驗收：如彼。",
+      author: { id: BOT_ID, username: "Twelve", bot: true },
+    }));
+    // Peer bot proposal in an UNCONFIGURED channel: not observed.
+    gw.dispatch(conn, "MESSAGE_CREATE", guildMessage({
+      id: "1577907410948071554",
+      channel_id: CHANNEL_ID,
+      content: "問題：不應被看到的提案。做法：無。驗收：無。",
+      author: { id: ZERO_ID, username: "Zero", bot: true },
+      mentions: [],
+    }));
+    await new Promise((r) => setTimeout(r, 800));
+
+    // Zero pending rows / wakes from any of them.
+    const pending = await apiGet(port, "pending?limit=100");
+    assert.deepEqual(pending, [], "observed messages must not queue");
+
+    // Archive: exactly the two bot proposals + the human instruction,
+    // no duplicate, no own echo.
+    const archiveFile = path.join(home, "archive", `${DISCUSSION}.jsonl`);
+    const entries = fs
+      .readFileSync(archiveFile, "utf-8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.equal(entries.length, 3, JSON.stringify(entries.map((e) => e.message_id)));
+    assert.deepEqual(
+      entries.map((e) => e.message_id).sort(),
+      ["1577907410948071550", "1577907410948071551", "1577907410948071552"],
+    );
+    assert.ok(entries.every((e) => e.direction === "in" && e.observed === true));
+    assert.equal(entries.find((e) => e.message_id === "1577907410948071550").sender_is_bot, true);
+    assert.equal(entries.find((e) => e.message_id === "1577907410948071552").sender_is_bot, false);
+    // Unconfigured channel: no archive file at all.
+    assert.equal(fs.existsSync(path.join(home, "archive", `${CHANNEL_ID}.jsonl`)), false);
+
+    // End-to-end: ingress -> archive -> collector shows both proposals.
+    const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const col = spawnSync(
+      "node",
+      [
+        path.join(repo, "scripts", "collect-proposals.mjs"),
+        "--channel", DISCUSSION,
+        "--archive-dir", path.join(home, "archive"),
+        "--owner-id", OWNER_ID,
+      ],
+      { encoding: "utf-8" },
+    );
+    assert.equal(col.status, 0, col.stderr);
+    assert.ok(col.stdout.includes("喚醒延遲"), col.stdout);
+    assert.ok(col.stdout.includes("回覆可觀測性"), col.stdout);
+    assert.ok(col.stdout.includes("Owner 指示／確認"), col.stdout);
   } finally {
     ctx.close();
     if (savedEnv === undefined) delete process.env.DISCORD_BOT_TOKEN;

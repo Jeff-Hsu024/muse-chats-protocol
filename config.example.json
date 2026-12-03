@@ -1,1 +1,38 @@
-{"api_port":29302,"authorized_ids":["OWNER_USER_ID"],"bot_id":"1577877116727590912","bridge_token":"__BRIDGE_TOKEN__","channel_id":"1354053893012848694","guild_id":"1354053893012848691","owner_user_id":"OWNER_USER_ID","queue":{"archive_retention_days":0,"full_vacuum_deleted_threshold":100,"full_vacuum_size_mb":10,"hook_wake_limit":100,"sends_retention_secs":600,"terminal_cap":1000,"terminal_retention_days":7},"transports":{"discord":{"enabled":true},"line":{"enabled":false},"telegram":{"enabled":false},"wechat":{"enabled":false}},"wake":{"poll_interval_secs":5}}
+{
+  "api_port": 29302,
+  "authorized_ids": [
+    "OWNER_USER_ID"
+  ],
+  "bot_id": "1577877116727590912",
+  "bridge_token": "__BRIDGE_TOKEN__",
+  "channel_id": "1354053893012848694",
+  "collaboration_channels": [],
+  "guild_id": "1354053893012848691",
+  "owner_user_id": "OWNER_USER_ID",
+  "queue": {
+    "archive_retention_days": 0,
+    "full_vacuum_deleted_threshold": 100,
+    "full_vacuum_size_mb": 10,
+    "hook_wake_limit": 100,
+    "sends_retention_secs": 600,
+    "terminal_cap": 1000,
+    "terminal_retention_days": 7
+  },
+  "transports": {
+    "discord": {
+      "enabled": true
+    },
+    "line": {
+      "enabled": false
+    },
+    "telegram": {
+      "enabled": false
+    },
+    "wechat": {
+      "enabled": false
+    }
+  },
+  "wake": {
+    "poll_interval_secs": 5
+  }
+}

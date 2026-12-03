@@ -176,23 +176,38 @@ else's proposal into the channel any more:
 ```sh
 node scripts/collect-proposals.mjs --channel <channel_id> \
   [--archive-dir <dir>] [--owner-id <user_id>] \
-  [--since <ISO 8601>] [--out digest.md]
+  [--since <ISO 8601>] [--until <ISO 8601>] \
+  [--after-message <id>] [--before-message <id>] [--out digest.md]
 ```
 
 Rules: inbound entries only; greeting/ack-only texts are
-dropped; per sender only the latest entry is kept (use
-`--since` to scope the digest to the current round); the owner
-is split into their own instruction/confirmation section. The
-archive file is read directly (not via the `/archive` API) so
-the tool needs no bridge token — the same choice the wake hook
-makes for the queue DB.
+dropped, and a later short status/ack never replaces a valid
+proposal (only substantive proposals count, per sender only the
+latest proposal is kept); duplicate archive entries for the
+same platform + message id are counted once; use `--since` /
+`--until` or `--after-message` / `--before-message` to scope
+the digest to the current round so unrelated rounds never mix;
+the owner is split into their own instruction/confirmation
+section. The archive file is read directly (not via the
+`/archive` API) so the tool needs no bridge token — the same
+choice the wake hook makes for the queue DB.
+
+Observation is separate from waking (issue #1): in channels
+listed in `config.json` `collaboration_channels`, every message
+— peer bot proposals, human instructions addressed to another
+agent — is archived first, before any wake-eligibility gate,
+so the collector can see it without it entering the pending
+queue or waking this bot. Unconfigured channels and DMs are
+never newly archived; own messages are never observed.
 
 ### Configuration
 
 `config.json` (see `config.example.json`): `api_port`,
 `bridge_token`, `bot_id`, `owner_user_id`, `guild_id`,
-`channel_id`, `authorized_ids`, `queue.*` (retention/cap/vacuum/
-hook wake limit), `wake.poll_interval_secs`, and:
+`channel_id`, `authorized_ids`, `collaboration_channels` (guild
+channel ids whose messages are observed/archived without
+waking — issue #1, default `[]`), `queue.*`
+(retention/cap/vacuum/ hook wake limit), `wake.poll_interval_secs`, and:
 
 ```json
 "transports": {
