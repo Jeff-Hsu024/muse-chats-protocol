@@ -2059,6 +2059,10 @@ async function enqueueMessage(msg) {
   const author = msg.author || {};
   const authorId = author.id != null ? String(author.id) : null;
   if (authorId !== null && authorId === bid) return null; // never queue our own messages
+  const guildId = msg.guild_id != null ? String(msg.guild_id) : null;
+  const isDm = guildId === null;
+  const channel = String(msg.channel_id);
+  const messageId = String(msg.id);
   // Item 1 (2026-12-03): never queue another bot's messages — this is
   // the cut that breaks the bot-to-bot greeting loop at ingress.
   // Discord sets author.bot on bot users and on webhook authors.
@@ -2066,10 +2070,6 @@ async function enqueueMessage(msg) {
     log(`MESSAGE_CREATE skipped: msg=${messageId} channel=${channel} sender=${author.username || "?"} reason=bot-sender`);
     return null;
   }
-  const guildId = msg.guild_id != null ? String(msg.guild_id) : null;
-  const isDm = guildId === null;
-  const channel = String(msg.channel_id);
-  const messageId = String(msg.id);
 
   const db = openDb();
   const existing = db.prepare("SELECT * FROM messages WHERE message_id = ?").get(messageId);
