@@ -35,6 +35,78 @@ GATEWAY_HOME="${GATEWAY_HOME:-${BRIDGE_HOME:-$HOME/workspace/goals/twelve-discor
 DB="$GATEWAY_HOME/queue.db"
 CONFIG="$GATEWAY_HOME/config.json"
 
+# --- Gateway supervisor: zero-token recovery after a VM restart ---
+# A Muse VM can be restarted or replaced at any time. The only thing
+# lost is the running Gateway process: the code, config, token file,
+# queue and settings all live under ~/workspace and survive. Every
+# poll, make sure the Gateway is running; if it is not, restart it
+# right here, in this script — no agent wake, no token use. A
+# restart that keeps failing is the only thing that wakes anyone.
+# Backoff: at most one start attempt per 60s; wake after 5 failed
+# attempts in a row. Dry runs never start anything.
+SUPERVISOR_STATE="$HOME/hooks/state/discord-gateway"
+mkdir -p "$SUPERVISOR_STATE" 2>/dev/null || true
+LAST_ATTEMPT="$SUPERVISOR_STATE/last_attempt"
+FAILURES="$SUPERVISOR_STATE/failures"
+
+gateway_running() {
+  local pid=""
+  if [ -r "$GATEWAY_HOME/gateway.pid" ]; then
+    pid="$(cat "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true)"
+  fi
+  if [ -n "$pid" ] && [ -d "/proc/$pid" ] && grep -q "gateway.mjs" "/proc/$pid/cmdline" 2>/dev/null; then
+    return 0
+  fi
+  # No valid pidfile (e.g. started by hand before pidfiles existed):
+  # fall back to a process scan on the exact path and adopt the PID
+  # instead of starting a duplicate. The pattern is built from the
+  # expanded path at runtime, so it cannot match this script.
+  local found=""
+  found="$(pgrep -f "node $GATEWAY_HOME/gateway.mjs" 2>/dev/null | head -n 1 || true)"
+  if [ -n "$found" ] && [ -d "/proc/$found" ]; then
+    echo "$found" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+if ! gateway_running; then
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
+    log "gateway not running (dry run, not starting it)" '{}'
+  else
+    now="$(date +%s)"
+    last="0"
+    [ -r "$LAST_ATTEMPT" ] && last="$(cat "$LAST_ATTEMPT" 2>/dev/null || echo 0)"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ $((now - last)) -ge 60 ]; then
+      echo "$now" > "$LAST_ATTEMPT" 2>/dev/null || true
+      if [ -x "$GATEWAY_HOME/recover.sh" ]; then
+        "$GATEWAY_HOME/recover.sh" "$GATEWAY_HOME" >/dev/null 2>&1 || true
+      elif command -v node >/dev/null 2>&1 && [ -f "$GATEWAY_HOME/gateway.mjs" ]; then
+        GATEWAY_HOME="$GATEWAY_HOME" env -u DISCORD_BOT_TOKEN nohup node "$GATEWAY_HOME/gateway.mjs" >> "$GATEWAY_HOME/gateway.log" 2>&1 &
+        echo $! > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+      fi
+      sleep 2
+      if gateway_running; then
+        echo 0 > "$FAILURES" 2>/dev/null || true
+        log "gateway was down, restarted it" '{}'
+      else
+        n="0"
+        [ -r "$FAILURES" ] && n="$(cat "$FAILURES" 2>/dev/null || echo 0)"
+        case "$n" in ''|*[!0-9]*) n=0 ;; esac
+        n=$((n + 1))
+        echo "$n" > "$FAILURES" 2>/dev/null || true
+        log "gateway restart failed" "{\"attempt\": $n}"
+        if [ "$n" -ge 5 ]; then
+          echo 0 > "$FAILURES" 2>/dev/null || true
+          wake "discord gateway keeps failing to start" '{"gateway": "down"}'
+          exit 0
+        fi
+      fi
+    fi
+  fi
+fi
+
 if ! command -v sqlite3 >/dev/null 2>&1; then
   log "sqlite3 not available" '{}'
   silent "discord queue unavailable" '{}'

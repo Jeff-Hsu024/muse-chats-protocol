@@ -68,8 +68,12 @@ Twelve. Read it before changing anything.
    transport's `onMessage` into the queue (with settings
    gating), and serves the HTTP API. The hook script reads
    `queue.db` read-only every few seconds and wakes the worker
-   only when a pending message exists. Pure bash + sqlite3, no
-   HTTP, no token, never writes.
+   only when a pending message exists — and it is also the
+   Gateway's supervisor: if the Gateway process is down (for
+   example after a VM restart) the hook restarts it itself via
+   `scripts/recover.sh` and stays silent (see "Recovering after
+   a VM restart"). Pure bash + sqlite3, no HTTP, no token,
+   never writes to the queue.
 
 The flow of one message:
 
@@ -121,11 +125,44 @@ Install the wake hook (the script itself needs `sqlite3` and a
 
 ```sh
 cp hooks/discord_bridge_pending.sh ~/hooks/scripts/
+cp scripts/recover.sh <gateway-home>/recover.sh
 # point GATEWAY_HOME at the directory holding queue.db + config.json
 ```
 
 Then the worker claims work with `GET /<bridge_token>/pending`
 and replies with `POST /<bridge_token>/reply`.
+
+### Recovering after a VM restart (zero-token)
+
+A Muse VM can be restarted or replaced at any time. When that
+happens the only thing lost is the **running Gateway process**:
+the code, `config.json`, `bot_token.txt`, `queue.db` and
+`settings.json` all live under `~/workspace` and survive, and
+`/tmp` is wiped. Recovery needs no agent turn and no token:
+
+1. **Automatic (normal case).** The wake hook is also the
+   Gateway's supervisor: every poll it checks whether the
+   Gateway process is alive (pidfile + `/proc/<pid>/cmdline`,
+   with a process-scan fallback that adopts a running Gateway
+   instead of starting a duplicate). If the Gateway is down,
+   the hook starts it itself via `scripts/recover.sh` and
+   stays silent — Twelve is back online within one poll
+   interval, and nobody is woken. Backoff: at most one start
+   attempt per 60s; only after 5 failed starts in a row does
+   the hook wake an agent, because that means something is
+   genuinely wrong (bad token file, broken `gateway.mjs`).
+   Verified live 2026-12-03: killing the Gateway was followed
+   by an automatic restart within ~10s, no wake.
+2. **By hand.** If you do not want to wait for the next poll,
+   or to debug a Gateway that will not stay up:
+   `./scripts/recover.sh [gateway-home]` — checks, starts,
+   and verifies the HTTP API answers; a running Gateway is
+   left untouched. Exit 0 means running and answering.
+
+Do not rely on a systemd unit for this: unit files live
+outside `~/workspace` and do not survive a VM replacement,
+while the hook is registered in the runtime and the script
+lives in the home directory, so both survive.
 
 ### Configuration
 
