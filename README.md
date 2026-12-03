@@ -320,6 +320,12 @@ next extraction steps.
   from the vault credential (surrogate) at Gateway startup and
   verifies Discord accepts it — until that is done and tested,
   do not claim the Gateway runs on the Vault alone.
+- **Vault swap is broken (diagnosed 2026-12-03).** The same token
+  value returns 200 via a direct file read but 401 through the
+  Vault credential (both `Bot <surrogate>` and bare-surrogate
+  header forms, fresh credential, surrogate rotated) and 4004 on
+  Gateway Identify. The live Gateway therefore runs from
+  `bot_token.txt` until the Vault replacement path is fixed.
 - **Telegram / LINE / WeChat are stubs**: mapping functions exist
   and are tested, but `connect()` / `send()` / `reply()` /
   `openDm()` throw `not implemented yet`.
