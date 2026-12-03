@@ -3,10 +3,13 @@
 #
 # Reads the queue SQLite DB read-only and wakes Muse only when there
 # are pending messages. No HTTP, no bridge token, no claim, and never
-# writes to the queue (no --compact, no UPDATE/DELETE, no state
-# writes anywhere). A missing, unreadable, or corrupt queue.db is
-# silent, never an error wake. HATCH_HOOK_DRY_RUN=1 behaves the same:
-# the check is read-only either way.
+# writes to the queue (no --compact, no UPDATE/DELETE). The only
+# files the hook writes are its own small state files under
+# ~/hooks/state (gateway supervisor bookkeeping and the channel
+# cooldown below) — never in the gateway home, never in the DB.
+# A missing, unreadable, or corrupt queue.db is silent, never an
+# error wake. HATCH_HOOK_DRY_RUN=1 never writes state and reports
+# the unfiltered pending set.
 #
 # Wake payload carries place + platform info so the worker knows
 # where each message is without a second lookup:
@@ -22,8 +25,22 @@
 # numeric / 0|1 / null, and every platform is a safe lowercase
 # token ([a-z][a-z0-9_-]*); any row failing validation is skipped,
 # never emitted. The per-wake row limit comes from config.json
-# `queue.hook_wake_limit` (default 100, clamped 1-1000); only that
-# number is read from the config file, never the token.
+# `queue.hook_wake_limit` (default 100, clamped 1-1000). Config
+# reads are limited to that number, the cooldown seconds and the
+# owner id below — the bridge token is never read.
+#
+# Channel cooldown (proposal item 4, Phase 2): all pending rows of
+# one channel already ride in a single wake payload, so repeat
+# wakes for the SAME unclaimed rows are pure noise. After a wake
+# includes a guild channel, that channel is not woken again for
+# `queue.hook_cooldown_secs` (default 120, clamped 0-3600, 0 = off)
+# while every pending row in it was already in the earlier wake —
+# a NEWER pending row breaks the cooldown immediately. DM channels
+# are exempt (a DM is addressed to the bot by definition), and so
+# is any channel holding a pending message from the owner
+# (config.json `owner_user_id`, a public snowflake). Suppressed
+# channels are named in the wake payload as `cooldown_channels`
+# when other channels still wake. See docs/wake-behavior.md.
 #
 # Hook protocol: source "$HATCH_HOOK_RUNTIME", then exactly one
 # terminal silent/wake call per run (log calls are not terminal).
@@ -169,6 +186,51 @@ except Exception:
   esac
 fi
 
+# Cooldown seconds + owner id from the same config file, extracted
+# with the same python3 / jq / grep fallback chain as LIMIT above.
+# cooldown: queue.hook_cooldown_secs, default 120, clamped 0-3600
+# (0 disables the cooldown). owner: owner_user_id (digits only).
+COOLDOWN=120
+OWNER_ID=""
+if [ -r "$CONFIG" ]; then
+  raw_cool=""
+  raw_owner=""
+  if command -v python3 >/dev/null 2>&1; then
+    raw_cool="$(python3 -c 'import json,sys
+try:
+    v = json.load(open(sys.argv[1])).get("queue", {}).get("hook_cooldown_secs")
+    print(v if isinstance(v, int) and not isinstance(v, bool) else "")
+except Exception:
+    print("")' "$CONFIG" 2>/dev/null || true)"
+    raw_owner="$(python3 -c 'import json,sys
+try:
+    v = json.load(open(sys.argv[1])).get("owner_user_id")
+    print(v if isinstance(v, (str, int)) and not isinstance(v, bool) else "")
+except Exception:
+    print("")' "$CONFIG" 2>/dev/null || true)"
+  elif command -v jq >/dev/null 2>&1; then
+    raw_cool="$(jq -r '.queue.hook_cooldown_secs // empty' "$CONFIG" 2>/dev/null || true)"
+    raw_owner="$(jq -r '.owner_user_id // empty' "$CONFIG" 2>/dev/null || true)"
+  else
+    raw_cool="$(grep -Eo '"hook_cooldown_secs"[[:space:]]*:[[:space:]]*[0-9]+' "$CONFIG" 2>/dev/null | grep -Eo '[0-9]+$' | head -n 1 || true)"
+    raw_owner="$(grep -Eo '"owner_user_id"[[:space:]]*:[[:space:]]*"?[0-9]+' "$CONFIG" 2>/dev/null | grep -Eo '[0-9]+$' | head -n 1 || true)"
+  fi
+  case "$raw_cool" in
+    ''|*[!0-9]*) ;;
+    *) COOLDOWN="$raw_cool"; if [ "$COOLDOWN" -gt 3600 ]; then COOLDOWN=3600; fi ;;
+  esac
+  case "$raw_owner" in
+    ''|*[!0-9]*) ;;
+    *) OWNER_ID="$raw_owner" ;;
+  esac
+fi
+
+# Cooldown state: one small file per (gateway home, channel) in the
+# hook state dir — keyed by a checksum of the gateway-home path so
+# different homes never share cooldowns. Content: "<epoch> <max_id>"
+# of the last wake that included the channel.
+COOLDOWN_DIR="${TWELVE_HOOK_STATE_DIR:-$HOME/hooks/state/discord-bridge-cooldown}/$(printf '%s' "$GATEWAY_HOME" | cksum | cut -d' ' -f1)"
+
 # Read-only query: pending rows with place + platform info, oldest first.
 # The mode=ro URI plus SELECT-only statement cannot modify the DB.
 if ! rows="$(sqlite3 -list -separator '|' -noheader "file:$DB?mode=ro" "SELECT id, platform, channel_id, guild_id, is_dm, sender_id, mentioned_bot FROM messages WHERE status='pending' ORDER BY id LIMIT $LIMIT;" 2>/dev/null)"; then
@@ -177,13 +239,11 @@ if ! rows="$(sqlite3 -list -separator '|' -noheader "file:$DB?mode=ro" "SELECT i
   exit 0
 fi
 
-ids_json=""
-records_json=""
-declare -A by_channel=()
-declare -A by_platform=()
-dm_count=0
-guild_count=0
-count=0
+# Pass 1: validate rows, keep the JSON fragments, and aggregate
+# per channel (max pending id, has-DM, has-owner) for the cooldown
+# decision below.
+declare -a row_ids=() row_frags=() row_chans=() row_plats=() row_dms=()
+declare -A chan_max=() chan_dm=() chan_owner=()
 
 if [ -n "$rows" ]; then
   while IFS='|' read -r id platform channel guild is_dm sender mentioned; do
@@ -197,19 +257,80 @@ if [ -n "$rows" ]; then
     case "$sender" in ''|*[!0-9]*) continue ;; esac
     case "$mentioned" in 0|1) ;; *) continue ;; esac
     if [ -z "$guild" ]; then guild_json="null"; else guild_json="$guild"; fi
-    if [ -n "$ids_json" ]; then ids_json="$ids_json,"; fi
-    ids_json="$ids_json$id"
-    if [ -n "$records_json" ]; then records_json="$records_json,"; fi
-    records_json="$records_json{\"id\": $id, \"platform\": \"$platform\", \"channel_id\": $channel, \"guild_id\": $guild_json, \"is_dm\": $is_dm, \"sender_id\": $sender, \"mentioned_bot\": $mentioned}"
-    by_channel["$channel"]=$(( ${by_channel["$channel"]:-0} + 1 ))
-    by_platform["$platform"]=$(( ${by_platform["$platform"]:-0} + 1 ))
-    if [ "$is_dm" = "1" ]; then dm_count=$((dm_count + 1)); else guild_count=$((guild_count + 1)); fi
-    count=$((count + 1))
+    row_ids+=("$id")
+    row_frags+=("{\"id\": $id, \"platform\": \"$platform\", \"channel_id\": $channel, \"guild_id\": $guild_json, \"is_dm\": $is_dm, \"sender_id\": $sender, \"mentioned_bot\": $mentioned}")
+    row_chans+=("$channel")
+    row_plats+=("$platform")
+    row_dms+=("$is_dm")
+    cur_max="${chan_max[$channel]:-0}"
+    if [ "$id" -gt "$cur_max" ]; then chan_max["$channel"]="$id"; fi
+    if [ "$is_dm" = "1" ]; then chan_dm["$channel"]=1; fi
+    if [ -n "$OWNER_ID" ] && [ "$sender" = "$OWNER_ID" ]; then chan_owner["$channel"]=1; fi
   done <<< "$rows"
 fi
 
+# Cooldown decision (item 4): a guild channel whose pending rows
+# were ALL already in a wake less than COOLDOWN seconds ago is
+# suppressed — the worker was already told; re-waking adds nothing.
+# A newer pending id, a DM row, or an owner row in the channel all
+# defeat the suppression. Dry runs never suppress (they report the
+# unfiltered set, like they never start the gateway).
+declare -A cooled=()
+cooled_list=""
+now_s=""
+if [ "$COOLDOWN" -gt 0 ] && [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "${#chan_max[@]}" -gt 0 ]; then
+  now_s="$(date +%s)"
+  for ch in "${!chan_max[@]}"; do
+    [ "${chan_dm[$ch]:-0}" = "1" ] && continue
+    [ "${chan_owner[$ch]:-0}" = "1" ] && continue
+    state_file="$COOLDOWN_DIR/$ch"
+    [ -r "$state_file" ] || continue
+    last_ts=""; last_max=""
+    read -r last_ts last_max < "$state_file" || continue
+    case "$last_ts" in ''|*[!0-9]*) continue ;; esac
+    case "$last_max" in ''|*[!0-9]*) continue ;; esac
+    if [ $((now_s - last_ts)) -lt "$COOLDOWN" ] && [ "${chan_max[$ch]}" -le "$last_max" ]; then
+      cooled["$ch"]=1
+      cooled_list="$cooled_list $ch"
+    fi
+  done
+fi
+
+# Pass 2: build the payload from the rows that survive the cooldown.
+ids_json=""
+records_json=""
+declare -A by_channel=()
+declare -A by_platform=()
+declare -A woken_chan=()
+dm_count=0
+guild_count=0
+count=0
+
+for i in "${!row_ids[@]}"; do
+  ch="${row_chans[$i]}"
+  [ "${cooled[$ch]:-0}" = "1" ] && continue
+  if [ -n "$ids_json" ]; then ids_json="$ids_json,"; fi
+  ids_json="$ids_json${row_ids[$i]}"
+  if [ -n "$records_json" ]; then records_json="$records_json,"; fi
+  records_json="$records_json${row_frags[$i]}"
+  by_channel["$ch"]=$(( ${by_channel["$ch"]:-0} + 1 ))
+  by_platform["${row_plats[$i]}"]=$(( ${by_platform["${row_plats[$i]}"]:-0} + 1 ))
+  if [ "${row_dms[$i]}" = "1" ]; then
+    dm_count=$((dm_count + 1))
+  else
+    guild_count=$((guild_count + 1))
+    woken_chan["$ch"]=1
+  fi
+  count=$((count + 1))
+done
+
 if [ "$count" -eq 0 ]; then
-  silent "discord queue empty" '{}'
+  if [ -n "$cooled_list" ]; then
+    log "discord pending suppressed by channel cooldown" '{}'
+    silent "discord pending in cooldown" '{}'
+  else
+    silent "discord queue empty" '{}'
+  fi
   exit 0
 fi
 
@@ -229,5 +350,27 @@ if [ "${#by_platform[@]}" -gt 0 ]; then
   done <<< "$(printf '%s\n' "${!by_platform[@]}" | sort)"
 fi
 
-payload="{\"count\": $count, \"ids\": [$ids_json], \"records\": [$records_json], \"by_channel\": {$by_channel_json}, \"by_platform\": {$by_platform_json}, \"dm_count\": $dm_count, \"guild_count\": $guild_count}"
+cooled_json=""
+if [ -n "$cooled_list" ]; then
+  cooled_arr=""
+  for c in $cooled_list; do
+    if [ -n "$cooled_arr" ]; then cooled_arr="$cooled_arr,"; fi
+    cooled_arr="$cooled_arr$c"
+  done
+  cooled_json=", \"cooldown_channels\": [$cooled_arr]"
+fi
+
+payload="{\"count\": $count, \"ids\": [$ids_json], \"records\": [$records_json], \"by_channel\": {$by_channel_json}, \"by_platform\": {$by_platform_json}, \"dm_count\": $dm_count, \"guild_count\": $guild_count$cooled_json}"
+
+# Record this wake for the cooldown before handing over: each
+# woken guild channel cools down from now, up to the max pending
+# id this wake carried. Live runs only — a dry run writes nothing.
+if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ] && [ "$COOLDOWN" -gt 0 ] && [ "${#woken_chan[@]}" -gt 0 ]; then
+  [ -n "$now_s" ] || now_s="$(date +%s)"
+  mkdir -p "$COOLDOWN_DIR" 2>/dev/null || true
+  for ch in "${!woken_chan[@]}"; do
+    printf '%s %s\n' "$now_s" "${chan_max[$ch]}" > "$COOLDOWN_DIR/$ch" 2>/dev/null || true
+  done
+fi
+
 wake "discord has pending messages" "$payload"

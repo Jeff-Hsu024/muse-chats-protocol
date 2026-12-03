@@ -27,7 +27,10 @@ import {
   mapTelegramMessageToCanonical,
 } from "../src/transports/telegram/adapter.mjs";
 import { decideEnqueue } from "../src/transports/discord/gateway.mjs";
-import { decideEnqueue as decideEnqueueCore } from "../src/core/settings.mjs";
+import {
+  decideEnqueue as decideEnqueueCore,
+  isGreetingOnly,
+} from "../src/core/settings.mjs";
 import {
   createLineTransport,
   mapLineEventToCanonical,
@@ -469,11 +472,13 @@ test("decideEnqueueCore: addressing filters — @ another bot / reply to someone
     true,
   );
   // Reply to someone else but @ this bot as well -> enqueues.
+  // (Substantive text: a bare "hey <@bot>" would be short-circuited
+  // by the item-3 greeting filter before addressing is consulted.)
   assert.equal(
     decideEnqueueCore(
       {
         ...base,
-        text: `hey <@${BOT_ID}>`,
+        text: `hey <@${BOT_ID}> look at this`,
         mentioned_user_ids: [BOT_ID],
         mentioned_bot: true,
         reply_to: { message_id: "1577885684600143995", sender_id: ZERO, sender_name: "Zero", text: "hi" },
@@ -524,6 +529,98 @@ test("decideEnqueueCore: addressing filters — @ another bot / reply to someone
     ),
     true,
   );
+});
+
+test("isGreetingOnly: pure greetings / acks across languages", () => {
+  const yes = [
+    "你好", "您好", "早安", "午安", "晚安", "嗨", "哈囉",
+    "收到", "收到，謝謝", "好的", "好喔", "謝謝", "謝謝你", "辛苦了",
+    "了解", "沒問題", "嗯嗯", "掰掰",
+    "hello", "hi", "hey", "good morning", "good night",
+    "thank you", "thanks", "ok", "okay", "got it", "noted",
+    "see you", "bye", "hello everyone", "hi there",
+    "こんにちは", "おはようございます", "ありがとうございます", "お疲れ様です",
+    "안녕하세요", "감사합니다",
+    "👍", "👋🙏", "！！！", "...", "",
+    "<@1577877116727590912>", // a bare ping carries no content
+    "<@1577877116727590912> 你好",
+    "hello <@1577877116727590912>",
+    "@everyone 早安",
+    "<:wave:123456789> hi",
+  ];
+  for (const t of yes) {
+    assert.equal(isGreetingOnly(t), true, `expected greeting-only: ${JSON.stringify(t)}`);
+  }
+});
+
+test("isGreetingOnly: anything substantive is NOT greeting-only", () => {
+  const no = [
+    "你好，請問今天幾點開會？", // greeting + question
+    "早安，這是今天的報告", // greeting + content
+    "你好嗎", // a question, not a bare greeting
+    "收到，我晚點處理", // ack + commitment
+    "謝謝你的報告", // thanks + object
+    "hello, can you check the build?", // greeting + request
+    "hello world", // classic first program — has a non-greeting word
+    "hi, the deploy failed again",
+    "ok computer",
+    "good luck with the release",
+    "yes", "no", // bare answers can be real answers — never short-circuited
+    "請幫我看一下這個",
+    "https://example.com/report", // a bare link is content
+    "今天天氣如何？",
+  ];
+  for (const t of no) {
+    assert.equal(isGreetingOnly(t), false, `expected substantive: ${JSON.stringify(t)}`);
+  }
+  assert.equal(isGreetingOnly(undefined), false);
+  assert.equal(isGreetingOnly(null), false);
+  assert.equal(isGreetingOnly(42), false);
+});
+
+test("decideEnqueueCore: greeting short-circuit (item 3)", () => {
+  const conversational = { who: { replies: "conversational", dms_from: "shared-servers" } };
+  const whenAddressed = { who: { replies: "when-addressed", dms_from: "shared-servers" } };
+  const OWNER = "607091249920475157";
+  const base = { sender_id: OWNER, is_dm: false, mentioned_bot: false };
+  // Pure greetings never enqueue, in any mode.
+  assert.equal(decideEnqueueCore({ ...base, text: "早安" }, conversational, OWNER, false, BOT_ID), false);
+  assert.equal(decideEnqueueCore({ ...base, text: "收到，謝謝" }, conversational, OWNER, false, BOT_ID), false);
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `<@${BOT_ID}> 你好`, mentioned_bot: true, mentioned_user_ids: [BOT_ID] },
+      whenAddressed, OWNER, false, BOT_ID,
+    ),
+    false,
+    "even an addressed pure greeting is short-circuited",
+  );
+  // …including in DMs (owner greeting the bot still carries nothing to do).
+  assert.equal(
+    decideEnqueueCore({ sender_id: OWNER, is_dm: true, text: "嗨" }, conversational, OWNER, true, BOT_ID),
+    false,
+  );
+  // Greeting + substance enqueues.
+  assert.equal(
+    decideEnqueueCore({ ...base, text: "早安，今天的報告在這裡" }, conversational, OWNER, false, BOT_ID),
+    true,
+  );
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: `<@${BOT_ID}> 你好，請問部署好了嗎`, mentioned_bot: true, mentioned_user_ids: [BOT_ID] },
+      whenAddressed, OWNER, false, BOT_ID,
+    ),
+    true,
+  );
+  // A greeting WITH an attachment carries content -> enqueues.
+  assert.equal(
+    decideEnqueueCore(
+      { ...base, text: "你好", attachments: [{ id: "1", filename: "a.png" }] },
+      conversational, OWNER, false, BOT_ID,
+    ),
+    true,
+  );
+  // Non-greeting short replies are untouched.
+  assert.equal(decideEnqueueCore({ ...base, text: "yes" }, conversational, OWNER, false, BOT_ID), true);
 });
 
 // ------------------------------------------------------- Discord send payload
@@ -636,6 +733,65 @@ test("discord: send splits text >1900 chars (code-point safe)", async () => {
   assert.equal([...bodies[1]].length, 1900);
   assert.equal([...bodies[2]].length, 200);
   assert.equal(bodies.join(""), long);
+});
+
+test("discord: sendAll returns every chunk id; send() keeps returning the first", async () => {
+  let seq = 0;
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init });
+    if (url.endsWith("/users/@me")) {
+      return { ok: true, status: 200, json: async () => ({ id: BOT_ID, username: "Twelve", bot: true }), text: async () => "" };
+    }
+    if (url.endsWith("/gateway/bot")) {
+      return { ok: true, status: 200, json: async () => ({ url: "wss://gateway.example" }), text: async () => "" };
+    }
+    seq += 1;
+    return { ok: true, status: 200, json: async () => ({ id: `chunk-id-${seq}` }), text: async () => "" };
+  };
+  const t = createDiscordTransport({ token: "fake-token", bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
+  await t.connect();
+  const long = "a".repeat(4000); // 3 chunks: 1900 + 1900 + 200
+  const ids = await t.sendAll({ channel_id: "42" }, long);
+  assert.deepEqual(ids, ["chunk-id-1", "chunk-id-2", "chunk-id-3"]);
+  const first = await t.send({ channel_id: "42" }, long);
+  assert.equal(first, "chunk-id-4", "send() still resolves to the first chunk id only");
+  const canonical = mapDiscordMessageToCanonical(guildMessage(), BOT_ID);
+  const replyIds = await t.replyAll(canonical, "b".repeat(2000)); // 2 chunks
+  assert.deepEqual(replyIds, ["chunk-id-7", "chunk-id-8"]);
+  const replyFirst = await t.reply(canonical, "short");
+  assert.equal(replyFirst, "chunk-id-9");
+  // Only the first reply chunk carries the message_reference.
+  const replyCalls = calls.filter((c) => c.url.endsWith("/messages"));
+  assert.equal(JSON.parse(replyCalls.at(-3).init.body).message_reference.message_id, "1577907410948071536");
+  assert.equal(JSON.parse(replyCalls.at(-2).init.body).message_reference, undefined);
+  assert.equal(JSON.parse(replyCalls.at(-1).init.body).message_reference.message_id, "1577907410948071536");
+  t.disconnect();
+});
+
+test("discord: typing posts to the channel typing endpoint", async () => {
+  const { fetchImpl, calls } = mockFetchFactory();
+  const t = createDiscordTransport({ token: "fake-token", bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
+  assert.equal(await t.typing("1354053893012848694"), true);
+  const call = calls.at(-1);
+  assert.equal(call.url, "https://discord.com/api/v10/channels/1354053893012848694/typing");
+  assert.equal(call.init.method, "POST");
+  assert.equal(call.init.headers.Authorization, "Bot fake-token");
+  await assert.rejects(() => t.typing(""), /channel_id missing/);
+  const noToken = createDiscordTransport({ bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
+  await assert.rejects(() => noToken.typing("123"), /token missing/);
+});
+
+test("memory: sendAll / replyAll / typing parity", async () => {
+  const t = createMemoryTransport({});
+  await t.connect();
+  assert.deepEqual(await t.sendAll({ channel_id: "c1" }, "hello"), ["memory-1"]);
+  const msg = { channel_id: "c1", platform_message_id: "m-1" };
+  assert.deepEqual(await t.replyAll(msg, "hi back"), ["memory-2"]);
+  assert.equal(await t.typing("c1"), true);
+  assert.equal(t.typingLog.length, 1);
+  assert.equal(t.typingLog[0].channel_id, "c1");
+  t.disconnect();
 });
 
 test("discord: connect throws without a token", async () => {

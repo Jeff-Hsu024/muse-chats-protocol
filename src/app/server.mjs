@@ -14,6 +14,10 @@
  *   POST /send      — { channel_id, text, files?, platform? }
  *   POST /ack       — { id }
  *   POST /dm        — { user_id, platform? }
+ *   POST /typing    — { channel_id, platform? }
+ * /reply and /send answer with the full chunk list
+ * (message_id = first chunk, message_ids = every chunk) so a
+ * multi-chunk send can be confirmed complete.
  * Anything else (including a missing/wrong bridge token) is a
  * uniform 404 — never 401, never a hint about which endpoint exists.
  *
@@ -122,6 +126,7 @@ const KNOWN_ENDPOINTS = new Set([
   "archive",
   "dm",
   "settings",
+  "typing",
 ]);
 
 // Platforms the server knows how to start, in start order. A
@@ -676,22 +681,40 @@ export async function createServer(options = {}) {
       log(`duplicate send blocked: channel=${channelId}`);
       return [409, { ok: false, error: "duplicate send blocked" }];
     }
-    let sentId = null;
+    // Prefer the detailed send surface (sendAll / replyAll) so the
+    // caller learns EVERY chunk's message id; transports without
+    // it fall back to the first-id-only send/reply.
+    let sentIds = [];
     try {
       if (opts.replyToMessageId != null && opts.record) {
-        sentId = await transport.reply(opts.record, text, { files });
-      } else {
-        sentId = await transport.send(
+        sentIds =
+          typeof transport.replyAll === "function"
+            ? await transport.replyAll(opts.record, text, { files })
+            : [await transport.reply(opts.record, text, { files })];
+      } else if (typeof transport.sendAll === "function") {
+        sentIds = await transport.sendAll(
           { channel_id: channelId },
           text,
           { files, ...(opts.replyToMessageId != null ? { reply_to_message_id: opts.replyToMessageId } : {}) },
         );
+      } else {
+        sentIds = [
+          await transport.send(
+            { channel_id: channelId },
+            text,
+            { files, ...(opts.replyToMessageId != null ? { reply_to_message_id: opts.replyToMessageId } : {}) },
+          ),
+        ];
       }
     } catch (err) {
       gateRelease(db, fp);
       log(`send failed: platform=${platform} channel=${channelId} error=${err.message}`);
       return [502, { ok: false, error: err.message || "send failed" }];
     }
+    sentIds = (Array.isArray(sentIds) ? sentIds : [sentIds])
+      .filter((id) => id != null)
+      .map(String);
+    const sentId = sentIds.length > 0 ? sentIds[0] : null;
     archiveAppend(archiveDir, channelId, {
       ts: new Date().toISOString(),
       direction: "out",
@@ -699,12 +722,13 @@ export async function createServer(options = {}) {
       platform,
       record_id: opts.recordId ?? null,
       message_id: sentId,
+      message_ids: sentIds,
       sender_id: botId,
       text,
       mentioned_bot: false,
       reply_to: opts.replyToMessageId ? { message_id: String(opts.replyToMessageId) } : null,
     });
-    return [200, { ok: true, platform, message_id: sentId, message_ids: [sentId] }];
+    return [200, { ok: true, platform, message_id: sentId, message_ids: sentIds }];
   }
 
   async function handleRequest(req, res) {
@@ -898,6 +922,37 @@ export async function createServer(options = {}) {
         sendJson(res, 200, { ok: true, platform, channel_id: channelId });
       } catch (err) {
         sendJson(res, 502, { ok: false, error: err.message || "openDm failed" });
+      }
+      return;
+    }
+
+    if (req.method === "POST" && endpoint === "typing") {
+      let body;
+      try {
+        body = await readBodyJson(req);
+      } catch {
+        sendJson(res, 400, { ok: false, error: "invalid json" });
+        return;
+      }
+      if (body.channel_id === undefined || body.channel_id === null || String(body.channel_id) === "") {
+        sendJson(res, 400, { ok: false, error: "channel_id is required" });
+        return;
+      }
+      const platform = body.platform || "discord";
+      const transport = transports.get(platform);
+      if (!transport) {
+        sendJson(res, 503, { ok: false, error: `transport not connected: ${platform}` });
+        return;
+      }
+      if (typeof transport.typing !== "function") {
+        sendJson(res, 503, { ok: false, error: `typing not supported: ${platform}` });
+        return;
+      }
+      try {
+        await transport.typing(String(body.channel_id));
+        sendJson(res, 200, { ok: true, platform, channel_id: String(body.channel_id) });
+      } catch (err) {
+        sendJson(res, 502, { ok: false, error: err.message || "typing failed" });
       }
       return;
     }

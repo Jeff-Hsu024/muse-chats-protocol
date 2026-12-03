@@ -498,8 +498,14 @@ test("server: MESSAGE_CREATE flows to the queue; bot senders blocked", async () 
     await waitFor(() => discord.isGatewayConnected(), 5000);
 
     const conn = gw.connections[0];
-    // Human @ -> queued, mentioned.
-    gw.dispatch(conn, "MESSAGE_CREATE", guildMessage());
+    // Human @ -> queued, mentioned. (Substantive text: the bare
+    // greeting in the default fixture is short-circuited by the
+    // item-3 greeting filter — covered by its own test below.)
+    gw.dispatch(
+      conn,
+      "MESSAGE_CREATE",
+      guildMessage({ content: "hello <@1577877116727590912>, is the queue working?" }),
+    );
     let pending = await waitFor(async () => {
       const rows = await apiGet(port, "pending?limit=100");
       return rows.length === 1 ? rows : null;
@@ -860,5 +866,204 @@ test("server: /pending idle_only blocks while a record is processing", async () 
     assert.equal(idle2[0].text, "two");
   } finally {
     ctx.close();
+  }
+});
+
+test("server: @everyone roll call counts as addressed in when-addressed mode", async () => {
+  const home = tempHome();
+  // when-addressed: only addressed guild messages may queue.
+  fs.writeFileSync(
+    path.join(home, "settings.json"),
+    JSON.stringify({
+      defaults: { who: { replies: "when-addressed", dms_from: "shared-servers" } },
+      dms: {},
+    }),
+  );
+  writeStagingConfig(home, { transports: { discord: { enabled: false } } });
+  const ctx = await createServer({ home });
+  await new Promise((r) => ctx.httpServer.listen(0, "127.0.0.1", r));
+  const port = ctx.httpServer.address().port;
+  let seq = 100;
+  const enqueue = (overrides = {}) =>
+    ctx.enqueueMessage({
+      platform: "discord",
+      platform_message_id: `1577907410948073${String(seq++).padStart(3, "0")}`,
+      channel_id: CHANNEL_ID,
+      server_id: GUILD_ID,
+      is_dm: false,
+      sender_id: OWNER_ID,
+      sender_name: "jokernov",
+      mentioned: false,
+      timestamp: new Date().toISOString(),
+      ...overrides,
+    });
+  try {
+    // A human roll call (@everyone) is addressed to everyone,
+    // including this bot -> queues even in when-addressed mode.
+    const rollCall = enqueue({
+      text: "@everyone roll call: please report your status",
+      mentioned: true,
+      mention_everyone: true,
+    });
+    assert.ok(rollCall && rollCall.status === "pending");
+    // A plain unaddressed message does not queue in this mode.
+    assert.equal(enqueue({ text: "just thinking out loud here" }), null);
+    // A bot's @everyone never counts (bot senders never queue).
+    assert.equal(
+      enqueue({
+        text: "@everyone roll call from a bot",
+        mentioned: true,
+        mention_everyone: true,
+        sender_id: "111222333444555666",
+        sender_is_bot: true,
+      }),
+      null,
+    );
+    // An @everyone PURE GREETING is still short-circuited (item 3
+    // wins over addressing: there is nothing to act on).
+    assert.equal(
+      enqueue({ text: "@everyone 早安", mentioned: true, mention_everyone: true }),
+      null,
+    );
+    const pending = await apiGet(port, "pending?limit=100");
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].text, "@everyone roll call: please report your status");
+  } finally {
+    ctx.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2: greeting short-circuit, full chunk ids, typing
+// ---------------------------------------------------------------------------
+
+async function apiPost(port, endpoint, body) {
+  const res = await fetch(`http://127.0.0.1:${port}/${BRIDGE_TOKEN}/${endpoint}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+test("server: pure greetings are short-circuited at enqueue (item 3)", async () => {
+  const home = tempHome();
+  writeLiveSettings(home);
+  writeStagingConfig(home, { transports: { discord: { enabled: false } } });
+  const ctx = await createServer({ home });
+  await new Promise((r) => ctx.httpServer.listen(0, "127.0.0.1", r));
+  const port = ctx.httpServer.address().port;
+  let seq = 0;
+  const enqueue = (overrides = {}) =>
+    ctx.enqueueMessage({
+      platform: "discord",
+      platform_message_id: `1577907410948072${String(seq++).padStart(3, "0")}`,
+      channel_id: CHANNEL_ID,
+      server_id: GUILD_ID,
+      is_dm: false,
+      sender_id: OWNER_ID,
+      sender_name: "jokernov",
+      mentioned: false,
+      timestamp: new Date().toISOString(),
+      ...overrides,
+    });
+  try {
+    // Pure greetings / acks never reach the queue.
+    assert.equal(enqueue({ text: "你好" }), null);
+    assert.equal(enqueue({ text: "hello <@1577877116727590912>", mentioned: true }), null);
+    assert.equal(enqueue({ text: "收到，謝謝" }), null);
+    assert.equal(enqueue({ text: "👍" }), null);
+    // Greeting + substance queues normally.
+    const withQuestion = enqueue({ text: "你好，請問部署好了嗎？" });
+    assert.ok(withQuestion && withQuestion.status === "pending");
+    // A greeting carrying an attachment queues too (content wins).
+    const withFile = enqueue({
+      text: "早安",
+      attachments: [{ id: "1", filename: "report.txt", url: null, size: 3 }],
+    });
+    assert.ok(withFile && withFile.status === "pending");
+    const pending = await apiGet(port, "pending?limit=100");
+    assert.equal(pending.length, 2);
+  } finally {
+    ctx.close();
+  }
+});
+
+test("server: /send and /reply return every chunk id; /typing posts through", async () => {
+  const home = tempHome();
+  fs.writeFileSync(path.join(home, "bot_token.txt"), "fake-token");
+  writeLiveSettings(home);
+  let seq = 0;
+  const restCalls = [];
+  const fetchImpl = async (url, init = {}) => {
+    restCalls.push({ url, init });
+    if (url.endsWith("/users/@me")) {
+      return { ok: true, status: 200, json: async () => ({ id: BOT_ID, username: "Twelve", bot: true }), text: async () => "" };
+    }
+    if (url.endsWith("/gateway/bot")) {
+      return { ok: true, status: 200, json: async () => ({ url: "wss://gateway.example" }), text: async () => "" };
+    }
+    if (url.endsWith("/typing")) {
+      return { ok: true, status: 204, json: async () => ({}), text: async () => "" };
+    }
+    seq += 1;
+    return { ok: true, status: 200, json: async () => ({ id: `sent-${seq}` }), text: async () => "" };
+  };
+  // fetch is a function, so it cannot ride in config.json — inject
+  // the whole config object through createServer's options instead.
+  const fileConfig = writeStagingConfig(home, {
+    transports: { discord: { enabled: true, ingress: false } },
+  });
+  const config = {
+    ...fileConfig,
+    transports: { discord: { enabled: true, ingress: false, fetch: fetchImpl } },
+  };
+  const savedEnv = process.env.DISCORD_BOT_TOKEN;
+  delete process.env.DISCORD_BOT_TOKEN;
+  const ctx = await createServer({ home, config });
+  await new Promise((r) => ctx.httpServer.listen(0, "127.0.0.1", r));
+  const port = ctx.httpServer.address().port;
+  try {
+    // /send with a 3-chunk text: message_id is the first chunk,
+    // message_ids carries all three, in order.
+    const sent = await apiPost(port, "send", { channel_id: CHANNEL_ID, text: "x".repeat(4000) });
+    assert.equal(sent.status, 200);
+    assert.equal(sent.body.message_id, "sent-1");
+    assert.deepEqual(sent.body.message_ids, ["sent-1", "sent-2", "sent-3"]);
+
+    // /reply to a queued record: same full-chunk contract.
+    const rec = ctx.enqueueMessage({
+      platform: "discord",
+      platform_message_id: "1577907410948072999",
+      channel_id: CHANNEL_ID,
+      server_id: GUILD_ID,
+      is_dm: false,
+      sender_id: OWNER_ID,
+      sender_name: "jokernov",
+      text: "please reply with the long report",
+      mentioned: true,
+      timestamp: new Date().toISOString(),
+    });
+    assert.ok(rec);
+    const replied = await apiPost(port, "reply", {
+      in_reply_to: rec.id,
+      text: "y".repeat(2000), // 2 chunks
+    });
+    assert.equal(replied.status, 200);
+    assert.equal(replied.body.id, rec.id);
+    assert.equal(replied.body.message_id, "sent-4");
+    assert.deepEqual(replied.body.message_ids, ["sent-4", "sent-5"]);
+
+    // /typing reaches the transport; a missing channel_id is a 400.
+    const typing = await apiPost(port, "typing", { channel_id: CHANNEL_ID });
+    assert.equal(typing.status, 200);
+    assert.equal(typing.body.ok, true);
+    assert.ok(restCalls.some((c) => c.url.endsWith(`/channels/${CHANNEL_ID}/typing`) && c.init.method === "POST"));
+    const badTyping = await apiPost(port, "typing", {});
+    assert.equal(badTyping.status, 400);
+  } finally {
+    ctx.close();
+    if (savedEnv === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = savedEnv;
   }
 });

@@ -6,7 +6,7 @@
  * hook: the wake payload now also carries `platform` per record
  * and a `by_platform` count map.
  *
- * 13 checks against scratch queue.db files built with the sqlite3 CLI:
+ * 20 checks against scratch queue.db files built with the sqlite3 CLI:
  *   H1  pending 0 -> silent
  *   H2  pending 3 (guild + DM + telegram row) -> wake with count 3
  *       and correct ids
@@ -25,6 +25,19 @@
  *   H12 guild-only wake -> dm_count 0, guild_count = count
  *   H13 config.json queue.hook_wake_limit caps the wake (limit 2
  *       with 3 pending -> count 2); no config.json -> default 100
+ *   H14 channel cooldown: a guild channel wakes once, then stays
+ *       silent while the same rows are still pending
+ *   H15 a NEWER pending row in the cooled channel breaks the
+ *       cooldown -> wake again with every id
+ *   H16 DM channels are exempt: DM pending wakes on every run
+ *   H17 owner exemption: a channel holding an owner row wakes
+ *       despite a fresh cooldown state; a non-owner channel with
+ *       the same state stays suppressed and is named in
+ *       cooldown_channels
+ *   H18 dry-run writes no cooldown state and is never suppressed;
+ *       the following live runs wake, then suppress
+ *   H19 an expired cooldown state (old timestamp) wakes again
+ *   H20 queue.hook_cooldown_secs = 0 disables the cooldown
  *
  * Uses a minimal HATCH_HOOK_RUNTIME stub providing silent/wake/log
  * that print one parseable line each. Fake tokens only; the hook
@@ -137,7 +150,7 @@ function sha256(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-console.log("Hook tests (13)");
+console.log("Hook tests (20)");
 
 // H1: pending 0 -> silent.
 {
@@ -318,6 +331,149 @@ console.log("Hook tests (13)");
   );
 }
 
-console.log(`\ntest-hook: PASS ${pass}/13  FAIL ${fail}`);
+// --- Cooldown helpers -------------------------------------------------------
+
+function slotFor(home) {
+  // The hook keys cooldown state by `cksum` of the gateway-home path.
+  return execFileSync("cksum", [], { input: home, encoding: "utf-8" }).trim().split(/\s+/)[0];
+}
+
+function seedCooldown(stateRoot, home, channel, epoch, maxId) {
+  const dir = path.join(stateRoot, slotFor(home));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, String(channel)), `${epoch} ${maxId}\n`, "utf-8");
+}
+
+function countFiles(dir) {
+  if (!fs.existsSync(dir)) return 0;
+  let n = 0;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    n += e.isDirectory() ? countFiles(path.join(dir, e.name)) : 1;
+  }
+  return n;
+}
+
+const OTHER_CHANNEL = "1354053893012848699";
+const OTHER_SENDER = "123456789012345678";
+
+// H14: guild channel wakes once, then the same pending rows are suppressed.
+{
+  const home = makeHome("coolbasic");
+  const state = path.join(ROOT, "coolbasic-state");
+  makeDb(home, [guildRow(1, "pending"), guildRow(2, "pending")]);
+  const env = { TWELVE_HOOK_STATE_DIR: state };
+  const d1 = decision(runHook(home, env));
+  const d2 = decision(runHook(home, env));
+  check(
+    "H14 cooldown: second run with same pending rows -> silent (cooldown)",
+    d1.kind === "wake" && d1.payload?.count === 2 &&
+      d2.kind === "silent" && /cooldown/i.test(d2.message || ""),
+    `first=${JSON.stringify(d1.raw)} second=${JSON.stringify(d2.raw)}`,
+  );
+}
+
+// H15: a newer pending row breaks the cooldown.
+{
+  const home = makeHome("coolnew");
+  const state = path.join(ROOT, "coolnew-state");
+  const db = makeDb(home, [guildRow(1, "pending")]);
+  const env = { TWELVE_HOOK_STATE_DIR: state };
+  const d1 = decision(runHook(home, env));
+  execFileSync("sqlite3", [db, `INSERT INTO messages (id, platform, channel_id, guild_id, is_dm, sender_id, mentioned_bot, message_id, text, status) VALUES (2, 'discord', '${GUILD_CHANNEL}', '${GUILD}', 0, '${OWNER}', 0, 'msg2', 'newer', 'pending');`]);
+  const d2 = decision(runHook(home, env));
+  check(
+    "H15 cooldown: newer pending row wakes again with all ids",
+    d1.kind === "wake" && d2.kind === "wake" &&
+      JSON.stringify(d2.payload?.ids) === JSON.stringify([1, 2]),
+    `first=${JSON.stringify(d1.raw)} second=${JSON.stringify(d2.raw)}`,
+  );
+}
+
+// H16: DM channels are exempt from the cooldown.
+{
+  const home = makeHome("cooldm");
+  const state = path.join(ROOT, "cooldm-state");
+  makeDb(home, [dmRow(1, "pending")]);
+  const env = { TWELVE_HOOK_STATE_DIR: state };
+  const d1 = decision(runHook(home, env));
+  const d2 = decision(runHook(home, env));
+  check(
+    "H16 cooldown: DM pending wakes on every run",
+    d1.kind === "wake" && d2.kind === "wake" && d2.payload?.count === 1,
+    `first=${JSON.stringify(d1.raw)} second=${JSON.stringify(d2.raw)}`,
+  );
+}
+
+// H17: owner rows defeat the cooldown; other channels stay suppressed.
+{
+  const home = makeHome("coolowner");
+  const state = path.join(ROOT, "coolowner-state");
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ owner_user_id: OWNER }), "utf-8");
+  makeDb(home, [
+    guildRow(1, "pending"),
+    [2, "discord", OTHER_CHANNEL, GUILD, 0, OTHER_SENDER, 0, "pending"],
+  ]);
+  const now = Math.floor(Date.now() / 1000);
+  seedCooldown(state, home, GUILD_CHANNEL, now, 9999);
+  seedCooldown(state, home, OTHER_CHANNEL, now, 9999);
+  const d = decision(runHook(home, { TWELVE_HOOK_STATE_DIR: state }));
+  check(
+    "H17 cooldown: owner channel wakes, non-owner channel suppressed + named",
+    d.kind === "wake" &&
+      JSON.stringify(d.payload?.ids) === JSON.stringify([1]) &&
+      JSON.stringify(d.payload?.cooldown_channels) === JSON.stringify([Number(OTHER_CHANNEL)]),
+    JSON.stringify(d.raw),
+  );
+}
+
+// H18: dry-run writes no state and is never suppressed.
+{
+  const home = makeHome("cooldry");
+  const state = path.join(ROOT, "cooldry-state");
+  makeDb(home, [guildRow(1, "pending")]);
+  const env = { TWELVE_HOOK_STATE_DIR: state };
+  const dry = decision(runHook(home, { ...env, HATCH_HOOK_DRY_RUN: "1" }));
+  const filesAfterDry = countFiles(state);
+  const live1 = decision(runHook(home, env));
+  const live2 = decision(runHook(home, env));
+  check(
+    "H18 cooldown: dry-run wakes + writes nothing; live wakes then suppresses",
+    dry.kind === "wake" && filesAfterDry === 0 &&
+      live1.kind === "wake" && live2.kind === "silent",
+    `dry=${JSON.stringify(dry.raw)} files=${filesAfterDry} live1=${JSON.stringify(live1.raw)} live2=${JSON.stringify(live2.raw)}`,
+  );
+}
+
+// H19: an expired cooldown state does not suppress.
+{
+  const home = makeHome("coolexpired");
+  const state = path.join(ROOT, "coolexpired-state");
+  makeDb(home, [guildRow(1, "pending")]);
+  seedCooldown(state, home, GUILD_CHANNEL, Math.floor(Date.now() / 1000) - 10000, 9999);
+  const d = decision(runHook(home, { TWELVE_HOOK_STATE_DIR: state }));
+  check(
+    "H19 cooldown: expired state -> wake",
+    d.kind === "wake" && d.payload?.count === 1,
+    JSON.stringify(d.raw),
+  );
+}
+
+// H20: hook_cooldown_secs = 0 disables the cooldown.
+{
+  const home = makeHome("cooloff");
+  const state = path.join(ROOT, "cooloff-state");
+  makeDb(home, [guildRow(1, "pending")]);
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ queue: { hook_cooldown_secs: 0 } }), "utf-8");
+  const env = { TWELVE_HOOK_STATE_DIR: state };
+  const d1 = decision(runHook(home, env));
+  const d2 = decision(runHook(home, env));
+  check(
+    "H20 cooldown: hook_cooldown_secs 0 -> every run wakes",
+    d1.kind === "wake" && d2.kind === "wake",
+    `first=${JSON.stringify(d1.raw)} second=${JSON.stringify(d2.raw)}`,
+  );
+}
+
+console.log(`\ntest-hook: PASS ${pass}/20  FAIL ${fail}`);
 if (failures.length) console.log(`failures: ${failures.join("; ")}`);
 process.exitCode = fail === 0 ? 0 : 1;

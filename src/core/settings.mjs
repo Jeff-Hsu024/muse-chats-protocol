@@ -301,6 +301,84 @@ function mentionedUserIdsOf(record) {
 }
 
 /**
+ * Greeting / acknowledgement words for the item-3 short-circuit.
+ * A message counts as greeting-only when, after stripping mentions,
+ * emoji, punctuation and whitespace, its remaining text segments
+ * ENTIRELY into these words (any mix, any of the covered languages).
+ * The lists are deliberately small and closed: any word outside the
+ * set makes the message substantive, so a greeting followed by a
+ * question or a request is never short-circuited. Bare answers
+ * ("yes" / "no" / 「對」) are NOT in the set — they can be real
+ * answers to a question and must keep waking the worker.
+ */
+const GREETING_WORDS = [
+  // English (segmented on the space-free string, longest first)
+  "greetings", "hello", "heyy", "hiya", "hey", "hi", "yo",
+  "good", "morning", "afternoon", "evening", "night",
+  "thanks", "thank", "you", "thx", "ty",
+  "ok", "okay", "kk", "got", "it", "noted", "ack",
+  "bye", "goodbye", "cya", "see", "ya",
+  "there", "everyone", "all", "guys", "folks", "team", "welcome",
+  // 繁體中文 / 简体中文
+  "您好", "你好", "哈囉", "哈啰", "嗨", "嘿",
+  "早安", "午安", "晚安", "安安",
+  "收到", "好的", "好喔", "好啊",
+  "謝謝", "谢谢", "感謝", "感谢", "多謝", "多谢", "辛苦了",
+  "掰掰", "再見", "再见", "拜拜",
+  "了解", "知道了", "明白", "沒問題", "没问题",
+  "嗯嗯", "嗯", "喔", "哦", "哈", "哈哈",
+  "你", "您", "啦", "囉", "呀",
+  // 日本語
+  "こんにちは", "おはよう", "こんばんは",
+  "ありがとう", "ございます", "おつかれさま", "お疲れ様です", "お疲れ様", "よろしく",
+  // 한국어
+  "안녕하세요", "안녕", "감사합니다", "고마워요", "수고하셨습니다", "반갑습니다",
+];
+const GREETING_SEGMENTS = [...new Set(GREETING_WORDS)].sort(
+  (a, b) => b.length - a.length,
+);
+const GREETING_MAX_CHARS = 24;
+
+/**
+ * True when a message's text carries no substantive content: it is
+ * empty, only mentions / emoji / punctuation, or composed solely of
+ * greeting & acknowledgement words (「你好」「早安」「收到，謝謝」
+ * "hello", "good morning", "thank you", "@Twelve 嗨"). Anything
+ * with a question, a request, or any other word returns false —
+ * the matcher fails open toward waking, never toward silence.
+ * Attachments are the caller's concern (decideEnqueue checks them);
+ * this function judges text only.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isGreetingOnly(text) {
+  if (typeof text !== "string") return false;
+  let s = text
+    .replace(/<a?:[a-zA-Z0-9_]+:\d+>/g, " ") // custom emoji markup
+    .replace(/<@!?\d+>/g, " ") // user mentions
+    .replace(/<#[0-9]+>/g, " ") // channel mentions
+    .replace(/@(everyone|here)\b/g, " ")
+    .toLowerCase();
+  // Keep only letters / numbers / whitespace: emoji, punctuation
+  // and symbols carry no substance on their own.
+  s = s.replace(/[^\p{L}\p{N}\s]+/gu, " ").replace(/\s+/g, " ").trim();
+  if (!s) return true; // mentions / emoji / punctuation only
+  const core = s.replace(/\s+/g, "");
+  if ([...core].length > GREETING_MAX_CHARS) return false;
+  // Greedy longest-first segmentation: the whole string must be
+  // consumed by greeting words, with nothing left over.
+  let rest = core;
+  let matched = 0;
+  while (rest.length > 0) {
+    const hit = GREETING_SEGMENTS.find((w) => rest.startsWith(w));
+    if (!hit) return false;
+    matched++;
+    rest = rest.slice(hit.length);
+  }
+  return matched > 0;
+}
+
+/**
  * Pure enqueue decision for one queued record against already-resolved
  * settings. Returns true to enqueue, false to skip.
  *
@@ -355,6 +433,17 @@ export function decideEnqueue(record, settings, ownerId, seenInGuild, botId) {
       typeof record.author === "object" &&
       record.author.bot === true);
   if (senderIsBot) return false;
+  // Item 3 (greeting short-circuit, Zero's proposal item 3, Phase 2):
+  // a message whose whole content is a greeting or acknowledgement
+  // and that carries no attachments has nothing to act on. It is
+  // acked by silence — never queued, so it never wakes the worker.
+  // (Ingress has no separate ack channel; not queueing is the
+  // ack-equivalent, exactly like the bot-sender skip above.) Any
+  // substantive content — a question, a request, an attachment —
+  // defeats the short-circuit; see isGreetingOnly.
+  const hasAttachments =
+    Array.isArray(record.attachments) && record.attachments.length > 0;
+  if (!hasAttachments && isGreetingOnly(record.text)) return false;
   const s = settings && typeof settings === "object" ? settings : clone(DEFAULT_PLACE);
   const replies = getPath(s, "who.replies") || "conversational";
   if (replies === "off") return false;

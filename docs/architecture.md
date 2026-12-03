@@ -146,6 +146,13 @@ back to (`placeForMessage`).
   not used by the live path; `server.mjs` queue access is targeted
   SQL via `claimPending` / `getRecordById` / `updateRecord` /
   `queueCounts` (see the comment at the top of `server.mjs`).
+  Phase 2 audit (2026-12-03): the hot paths (`/pending`, `/reply`,
+  `/ack`, `/send`, `/status`) were re-checked end to end — no
+  full-table loads remain outside the compat shims, and
+  `tests/test-targeted.mjs` guards that (source scan + EXPLAIN
+  QUERY PLAN index checks). Wake-path behaviour is documented in
+  `docs/wake-behavior.md`; latency measurements in
+  `docs/wake-latency.md`.
 - **Telegram / LINE / WeChat are stubs** (mapping done, transport
   methods throw `not implemented yet`).
 - **Snowflake ids as strings** — see the contract above.

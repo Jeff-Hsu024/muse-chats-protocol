@@ -14,6 +14,8 @@ import {
  *   { platform, connect(), disconnect(), send(destination, text, opts),
  *     reply(message, text, opts), openDm(userId), onMessage(handler),
  *     isConnected(), isGatewayConnected(), isGatewayFatal() }
+ * plus the optional detailed-send surface (sendAll / replyAll,
+ * resolving to every chunk's message id) and typing(channelId).
  *
  * Ingress is owned here via ./ingress.mjs: connect() starts the
  * Discord Gateway WebSocket (MESSAGE_CREATE -> mapDiscordMessageToCanonical
@@ -391,14 +393,16 @@ export function createDiscordTransport(config = {}) {
     },
 
     /**
-     * Send text to a Place ({channel_id}) or {channel_id}.
-     * Text >1900 chars is split into code-point-safe chunks (first
-     * chunk carries opts.files, if any). opts.reply_to_message_id
-     * turns the send into a reply. opts.files is an array of local
-     * file paths; any file >25 MB is rejected. Returns the created
-     * message id (string) of the first chunk.
+     * Send text to a Place ({channel_id}) or {channel_id}, chunk by
+     * chunk. Text >1900 chars is split code-point-safe (first chunk
+     * carries opts.files, if any). opts.reply_to_message_id turns
+     * the first chunk into a reply. opts.files is an array of local
+     * file paths; any file >25 MB is rejected before anything is
+     * sent. Resolves to the created message ids (string|null per
+     * chunk, in send order) — the full chunk list, so callers can
+     * confirm a multi-chunk send landed completely.
      */
-    async send(destination, text, opts = {}) {
+    async sendAll(destination, text, opts = {}) {
       const channelId = destination?.channel_id;
       if (!channelId) {
         throw new Error("Discord transport send: destination.channel_id missing");
@@ -414,7 +418,7 @@ export function createDiscordTransport(config = {}) {
         }
       }
       const chunks = splitText(text ?? "");
-      let firstId = null;
+      const ids = [];
       for (let i = 0; i < chunks.length; i++) {
         const replyTo = i === 0 ? (opts.reply_to_message_id ?? null) : null;
         let created;
@@ -428,20 +432,65 @@ export function createDiscordTransport(config = {}) {
         } else {
           created = await sendJson(channelId, chunks[i], replyTo);
         }
-        if (i === 0) firstId = created?.id != null ? String(created.id) : null;
+        ids.push(created?.id != null ? String(created.id) : null);
       }
-      return firstId;
+      return ids;
     },
 
     /**
-     * Reply to a canonical Message in its channel.
+     * Send text, resolving to the first chunk's message id only.
+     * Backwards-compatible surface: existing callers keep getting
+     * exactly the id they got before sendAll existed.
      */
-    async reply(message, text, opts = {}) {
-      return transport.send(
+    async send(destination, text, opts = {}) {
+      const ids = await transport.sendAll(destination, text, opts);
+      return ids.length > 0 ? ids[0] : null;
+    },
+
+    /**
+     * Reply to a canonical Message in its channel, resolving to
+     * every chunk's message id (see sendAll).
+     */
+    async replyAll(message, text, opts = {}) {
+      return transport.sendAll(
         { channel_id: message.channel_id },
         text,
         { ...opts, reply_to_message_id: message.platform_message_id },
       );
+    },
+
+    /**
+     * Reply to a canonical Message in its channel (first chunk id).
+     */
+    async reply(message, text, opts = {}) {
+      const ids = await transport.replyAll(message, text, opts);
+      return ids.length > 0 ? ids[0] : null;
+    },
+
+    /**
+     * Trigger the "typing…" indicator in a channel
+     * (POST /channels/{id}/typing). Discord shows it for ~10s or
+     * until a message lands. The endpoint answers 204 with no
+     * body, so success is judged on the status alone. Resolves
+     * true; throws on a missing token / channel or an API error.
+     */
+    async typing(channelId) {
+      if (!channelId) {
+        throw new Error("Discord transport typing: channel_id missing");
+      }
+      const t = currentToken();
+      if (!t) throw new Error("Discord transport: token missing");
+      const res = await requireFetch()(`${apiBase}/channels/${channelId}/typing`, {
+        method: "POST",
+        headers: { Authorization: `Bot ${t}` },
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => "");
+        throw new Error(
+          `Discord API POST /channels/${channelId}/typing failed: ${res.status}${detail ? ` ${detail}` : ""}`,
+        );
+      }
+      return true;
     },
 
     /** Open (or fetch) a DM channel with a user; returns channel id string. */

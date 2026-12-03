@@ -34,6 +34,18 @@
  * @property {(message: Message, text: string, opts?: Object) => Promise<string|null>} reply —
  *   reply to a canonical Message (in its channel, or as a DM when
  *   the message is a DM); resolves like send().
+ * @property {(destination: Place|{channel_id: string}, text: string, opts?: Object) => Promise<Array<string|null>>} [sendAll] —
+ *   optional detailed send: like send(), but resolves to EVERY
+ *   chunk's message id in send order, so callers can confirm a
+ *   multi-chunk send landed completely. send() remains the
+ *   first-id-only surface.
+ * @property {(message: Message, text: string, opts?: Object) => Promise<Array<string|null>>} [replyAll] —
+ *   optional detailed reply: like reply(), resolving to every
+ *   chunk's message id.
+ * @property {(channelId: string) => Promise<boolean>} [typing] —
+ *   optional typing indicator for a channel; resolves true when
+ *   the platform accepted it. Platforms without a typing concept
+ *   simply omit it.
  * @property {(userId: string) => Promise<string>} openDm — open (or
  *   find) a DM channel with `userId`; resolves to the channel_id
  *   string.

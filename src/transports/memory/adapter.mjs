@@ -24,6 +24,7 @@ export function createMemoryTransport(config = {}) {
   let connected = false;
   let handler = null;
   const outbox = [];
+  const typingLog = [];
   let counter = 0;
 
   const transport = {
@@ -31,6 +32,9 @@ export function createMemoryTransport(config = {}) {
 
     /** The live outbox: appended entries are { destination, text, opts, at }. */
     outbox,
+
+    /** The live typing log: appended entries are { channel_id, at }. */
+    typingLog,
 
     async connect() {
       connected = true;
@@ -74,6 +78,15 @@ export function createMemoryTransport(config = {}) {
     },
 
     /**
+     * Detailed send: the memory transport never chunks, so this is
+     * send() wrapped in a one-element id array (interface parity
+     * with the Discord adapter's sendAll).
+     */
+    async sendAll(destination, text, opts = {}) {
+      return [await transport.send(destination, text, opts)];
+    },
+
+    /**
      * Reply to a canonical Message: sends to its channel with a
      * reply reference to its platform id.
      */
@@ -83,6 +96,17 @@ export function createMemoryTransport(config = {}) {
         text,
         { ...opts, reply_to_message_id: message.platform_message_id },
       );
+    },
+
+    /** Detailed reply: one-element id array (see sendAll). */
+    async replyAll(message, text, opts = {}) {
+      return [await transport.reply(message, text, opts)];
+    },
+
+    /** Record a typing indicator for the channel; resolves true. */
+    async typing(channelId) {
+      typingLog.push({ channel_id: String(channelId), at: new Date().toISOString() });
+      return true;
     },
 
     /** Fake DM channel id for a user. */

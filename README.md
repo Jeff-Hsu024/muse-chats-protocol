@@ -348,7 +348,10 @@ Platform ingress models, for reference:
   exists.
 
 See `docs/architecture.md` for the full layer diagram and the
-next extraction steps.
+next extraction steps. Wake-path behaviour (poll, claim lease,
+greeting short-circuit, channel cooldown, @everyone addressing)
+is specified in `docs/wake-behavior.md`; measured wake latency
+lives in `docs/wake-latency.md`.
 
 ## Security
 

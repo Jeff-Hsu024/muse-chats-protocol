@@ -51,9 +51,10 @@
  *   addresses another bot is not for self; defaults to false.
  * @property {boolean} [bot_addressed] — a bot sender @-mentioned
  *   self or replied to one of self's messages. Only meaningful for
- *   bot senders; the enqueue gate admits it only when the text is
- *   substantive (see isGreetingOnly in settings.mjs). Defaults to
- *   false.
+ *   bot senders; bot senders never enqueue at all (item 1), so this
+ *   is an ingress-time signal only. For human senders, the item-3
+ *   greeting short-circuit lives in isGreetingOnly (settings.mjs).
+ *   Defaults to false.
  * @property {string} text
  * @property {boolean} mentioned — Twelve was mentioned / addressed
  * @property {string[]} [mentioned_user_ids] — explicit user mentions
