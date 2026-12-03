@@ -142,9 +142,8 @@ metadata first, word-list inference last):
 
 1. The bot's own messages, and **any bot sender** (Discord
    `author.bot`, incl. webhooks) — item 1. Bot messages never
-   enqueue in any mode, except a valid agent-to-agent invocation
-   envelope under an enabled `a2a` policy (see "Agent-to-agent
-   invocation" below).
+   enqueue in any mode, except an Explicit Wake from a
+   configured peer (see "Explicit wake" below).
 2. `who.replies = off` drops everything.
 3. DM access (`who.dms_from`): an unauthorised DM sender is
    dropped. A permitted DM is addressed to this bot by
@@ -188,7 +187,11 @@ for a human confirmation is never left hanging. Only a
 greeting that nobody addressed to this bot — a bare "早安"
 in a channel, an unaddressed "收到，謝謝" — is suppressed.
 Bot greetings are always blocked (rule 1), and `who.replies =
-off` still drops everything, including confirmations.
+off` still drops everything, including confirmations. A peer
+wake is the one bot exception to rule 1, and it is not exempt
+from this section: a peer wake whose whole content is a
+greeting or acknowledgement is suppressed too — a wake must
+carry something to say.
 
 ## Addressing and @everyone (roll call)
 
@@ -200,65 +203,71 @@ off` still drops everything, including confirmations.
   filter.
 - A **bot's** @ — including a bot's @everyone — never counts as
   addressed (item 2); bot senders are dropped by rule 1 anyway,
-  except for a valid agent-to-agent invocation envelope (below).
+  except for an Explicit Wake from a configured peer (below),
+  which requires an explicit @ of this bot, never @everyone.
 - In `conversational` mode every non-filtered human message
   enqueues, addressed or not; in `when-addressed` mode only
   addressed ones do. DMs always count as addressed (subject to
   `who.dms_from`).
 
-## Agent-to-agent invocation (opt-in, issue #2)
+## Explicit wake — attention routing (issue #2, revised)
 
 The anti-loop default stays: bot messages never wake anyone.
-A coordinator bot can still invoke a worker, but only through
-an explicit, structured envelope under an opt-in per-place
-policy — never through free-form mentions, replies, or
-greetings. There is no unrestricted `allowBots` and no
-keyword-only filter; the envelope and the authenticated
-identities are the control plane.
+A peer agent can still wake this instance, but only through
+an explicit @ under an opt-in per-place peer list — never
+through free-form mentions, replies, or greetings, and never
+through a task envelope. The protocol routes *attention*, not
+tasks: it knows who should pay attention, not what kind of
+work it is. There is no coordinator, no task id, no kind, no
+terminal state, and no budget. Coordination is a social role,
+not a setting — see `docs/group-talk.md`.
 
-- **Policy** (`settings.json`, per place, default off):
-  `a2a.mode` is `off` or `coordinator`; `a2a.coordinator_id`
-  is the one bot allowed to dispatch tasks to this instance;
-  `a2a.worker_ids` are the bots this instance (as coordinator)
-  may dispatch to; `a2a.max_invocations_per_task` (default 10)
-  bounds one task's whole tree (dispatches + results share one
-  budget; a new `task_id` starts a fresh budget). `who.replies
-  = off` still drops everything, including invocations.
-- **Envelope**: the message text carries a fenced block,
-  ```` ```twelve-invoke {json} ``` ````, with `kind` (`task` /
-  `ask` / `review` dispatch, `result` / `blocked` outcome),
-  `to` (recipient bot id), `task_id`, `invocation_id`,
-  `parent_id` / `correlation_id`, `terminal`, and `payload`.
-  Results must carry `correlation_id` — the dispatch they
-  answer. `from`, when present, must equal the authenticated
-  sender (Discord `author.id` inbound, the bot's own id
-  outbound); identity is matched on ids, never names or text.
-- **Inbound**: a bot message with no envelope is ordinary chat
-  and stays passive. A dispatch enqueues only when the sender
-  is the configured coordinator and `to` is this bot; a result
-  enqueues only when it correlates to an outstanding dispatch
-  from this coordinator, addressed to this bot, from the
-  dispatched worker. Rejected before queueing: unauthorized
-  sender, wrong recipient, malformed envelope, duplicate
-  `invocation_id` (even as a new Discord message id), stale
-  result, terminal task, exhausted budget.
-- **Outbound**: `/send` and `/reply` fence envelopes before
-  sending — only the coordinator dispatches, only to configured
-  workers; a result is sent only for a dispatch this bot
-  actually received. A rejected envelope answers 409 and never
-  leaves the server. A successful send records the invocation.
-- **State**: the `invocations` table in the queue DB persists
-  dedupe (`invocation_id` primary key) and terminal state. A
-  dispatch is `dispatched` while outstanding and becomes
-  `completed` / `blocked` when its result is accepted; a task
-  is terminal once a terminal result (`result` with
-  `terminal: true`, or `blocked`) was accepted for it, and
-  further envelopes for that `task_id` are stale. The same
-  queue and hook serve invocations — no new orchestrator.
+- **Policy** (`settings.json`, per place, default zero wake):
+  `wake.peer_ids` is the list of bot ids allowed to wake this
+  instance (default `[]` — nobody); `wake.cooldown_secs`
+  (default 60, 0 disables) is the per-peer cooldown between
+  accepted wakes. It is a simple frequency limit, not a task
+  budget — there is nothing to count, close, or reset.
+  `who.replies = off` still drops everything, including wakes.
+- **Inbound**: a bot message enqueues as a wake only when (a)
+  its sender's transport-authenticated id (Discord
+  `author.id`, never a name or text claim) is in
+  `wake.peer_ids` for the message's place, (b) it explicitly
+  @-mentions this bot (`mentioned_user_ids`, the adapter's
+  mentioned flag, or a literal `<@id>` in the text), and (c)
+  it is not greeting-only — a peer wake that is only a
+  greeting or acknowledgement ("早安", "收到，謝謝", a bare
+  ping) is suppressed, the same as unaddressed human chatter
+  (#5). A bot's @everyone does not wake: it names nobody in
+  particular. Bot DMs never wake. Rejected before queueing:
+  non-peer sender, no explicit @self, greeting-only content,
+  and a second wake from the same peer inside the cooldown.
+- **Outbound**: `/send` and `/reply` accept an optional
+  `wake_targets` array of snowflake id strings. The server
+  encodes each target as an explicit `<@id>` mention in the
+  sent text (targets already mentioned are not duplicated), so
+  the receiving side sees an explicit @ exactly like a human
+  mention. A malformed list answers 400 and nothing is sent.
+  No `wake_targets` means an ordinary group message. There is
+  no separate `/invoke` endpoint — `/send` with
+  `wake_targets` is the whole API.
+- **Correlation and dedupe need no new state**: a reply's
+  `message_reference` (`reply_to`) is the correlation, and the
+  queue already dedupes by (platform, message id), so a
+  redelivered wake never queues twice.
 - **Delivery** is at-least-once, like the rest of the queue:
-  the fence stops two live claimants and all duplicates, but a
-  crashed worker can still produce a duplicate reply (see the
-  delivery contract above).
+  the cooldown stops a rapid second wake, but a crashed
+  worker can still produce a duplicate reply (see the delivery
+  contract above).
+- **Compatibility (revised from 52fb7e3)**: the `a2a.*`
+  settings (`a2a.mode`, `a2a.coordinator_id`,
+  `a2a.worker_ids`, `a2a.max_invocations_per_task`) are
+  removed and replaced by `wake.peer_ids` /
+  `wake.cooldown_secs`; the ```` ```twelve-invoke ```` envelope
+  is no longer recognised — a message carrying one is ordinary
+  bot chat and stays passive. The `invocations` table is no
+  longer created or used; a table left behind in an older
+  queue DB is inert data and is never read or written.
 
 ## Channel cooldown (merged wake, item 4)
 

@@ -5,11 +5,9 @@
     }
   },
   "defaults": {
-    "a2a": {
-      "coordinator_id": "",
-      "max_invocations_per_task": 10,
-      "mode": "off",
-      "worker_ids": []
+    "wake": {
+      "cooldown_secs": 60,
+      "peer_ids": []
     },
     "greeting": {
       "suppress_unaddressed": true

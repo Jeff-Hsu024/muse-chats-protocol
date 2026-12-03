@@ -11,8 +11,8 @@
  *                      plus version / commit (see version.mjs)
  *   GET  /settings  — resolved per-place settings
  *   GET  /archive/<channel>?tail=N
- *   POST /reply     — { in_reply_to, text, files?, claim_token? }
- *   POST /send      — { channel_id, text, files?, platform? }
+ *   POST /reply     — { in_reply_to, text, files?, claim_token?, wake_targets? }
+ *   POST /send      — { channel_id, text, files?, platform?, wake_targets? }
  *   POST /ack       — { id, claim_token? }
  *   POST /dm        — { user_id, platform? }
  *   POST /typing    — { channel_id, platform? }
@@ -43,17 +43,20 @@
  * Own messages from the bot itself are never queued (discord
  * only: sender_id === bot_id).
  *
- * Agent-to-agent invocation (issue #2, opt-in): when the
- * per-place `a2a.mode` is "coordinator", a bot message carrying
- * a ```twelve-invoke envelope from the configured coordinator,
- * addressed to this bot, can enqueue — everything else from a
- * bot sender is still dropped, so the default stays zero wake
- * for bot messages. Outbound envelopes in /send and /reply are
- * fenced before sending (only the coordinator dispatches, only
- * to configured workers; results must correlate to an
- * outstanding dispatch). Dedupe, terminal state and the
- * per-task budget live in the `invocations` table in the queue
- * DB; see src/core/invocation.mjs and docs/wake-behavior.md.
+ * Explicit Wake / attention routing (issue #2, revised): the
+ * protocol routes attention, not tasks. A bot message enqueues
+ * only as a peer wake — its sender's transport-authenticated id
+ * is in the place's `wake.peer_ids`, and the message explicitly
+ * @-mentions this bot (a bot's @everyone does not wake). A
+ * greeting-only peer wake is suppressed like any other greeting
+ * (#5), and a per-peer cooldown (`wake.cooldown_secs`, default
+ * 60s) is the only rate limit — no envelope, no task id, no
+ * terminal state, no budget, no coordinator. The default (empty
+ * peer list) stays zero wake for bot messages. Outbound,
+ * `/send` / `/reply` accept an optional `wake_targets` array of
+ * snowflake strings, encoded as explicit `<@id>` mentions in
+ * the sent text; without it a send is an ordinary group
+ * message. See src/core/wake.mjs and docs/wake-behavior.md.
  *
  * Queue access here uses TARGETED SQL via the queue.mjs helpers
  * (claimPending / getRecordById / updateRecord / queueCounts /
@@ -107,21 +110,17 @@ import {
   loadSettings,
   resolveSettings,
   decideEnqueue,
+  isGreetingOnly,
   placeForRecord,
   parsePlace,
 } from "../core/settings.mjs";
 import { createTransport, listTransports } from "../core/transport.mjs";
 import { normalizeMessage, safeIdEqual } from "../core/message.mjs";
 import {
-  parseInvocationEnvelope,
-  validateInboundEnvelope,
-  validateOutboundEnvelope,
-  checkInboundInvocation,
-  checkOutboundInvocation,
-  commitInboundInvocation,
-  commitOutboundInvocation,
-  ensureInvocationSchema,
-} from "../core/invocation.mjs";
+  isPeerWakeCandidate,
+  wakeCooldownAdmit,
+  encodeWakeTargets,
+} from "../core/wake.mjs";
 import { getVersionInfo } from "./version.mjs";
 
 // Adapter imports register each platform in the core registry
@@ -516,9 +515,6 @@ export async function createServer(options = {}) {
           path.join(home, "queue.db"),
       );
   const db = options.db || openDb(dbPath);
-  // Issue #2: invocation store lives in the same DB; create it at
-  // startup so the table exists before any invocation arrives.
-  ensureInvocationSchema(db);
   const settingsPath = path.join(home, "settings.json");
   const dbDir = path.dirname(path.resolve(dbPath));
   const archiveDir = path.join(dbDir, "archive");
@@ -602,94 +598,48 @@ export async function createServer(options = {}) {
 
   const transports = new Map();
 
-  // Issue #2 — inbound agent-to-agent gate. Returns null to drop
-  // the message, or { envelope, dispatch } to enqueue it. The
-  // default stays zero wake for bot messages: only a valid
-  // structured envelope under an enabled a2a policy reaches the
-  // queue. All rejections are silent drops (logged, never queued)
-  // — ordinary bot chat, greetings, mentions and replies stay
-  // passive. `resolved` is the per-place settings for the message.
-  function checkBotInvocation(msg, resolved) {
-    const a2a = (resolved && resolved.a2a) || {};
-    if (a2a.mode !== "coordinator") return null;
-    if (resolved?.who?.replies === "off") return null;
-    const parsed = parseInvocationEnvelope(msg.text);
-    if (!parsed.ok) {
-      // No envelope block: ordinary bot chat. A malformed block is
-      // worth one log line — it is never queued either way.
-      if (parsed.error !== "no envelope") log(`a2a: dropped malformed envelope: ${parsed.error}`);
-      return null;
-    }
-    const envelope = parsed.envelope;
-    const staticCheck = validateInboundEnvelope(envelope, {
-      botId,
-      senderId: msg.sender_id,
-      senderIsBot: true,
-      coordinatorId: a2a.coordinator_id || "",
-      mode: a2a.mode,
-    });
-    if (!staticCheck.ok) {
-      log(`a2a: dropped inbound ${envelope.kind}: ${staticCheck.error}`);
-      return null;
-    }
-    const max = Number.isInteger(a2a.max_invocations_per_task)
-      ? a2a.max_invocations_per_task
-      : 10;
-    const checked = checkInboundInvocation(db, envelope, {
-      senderId: msg.sender_id,
-      coordinatorId: a2a.coordinator_id || "",
-      maxInvocationsPerTask: max,
-    });
-    if (!checked.ok) {
-      log(`a2a: dropped inbound ${envelope.kind} ${envelope.invocation_id}: ${checked.error}`);
-      return null;
-    }
-    return { envelope, dispatch: checked.dispatch };
-  }
+  // Explicit Wake cooldown state (issue #2, revised): sender id
+  // -> epoch seconds of the last ADMITTED wake from that peer.
+  // The recipient is always this instance, so the sender alone
+  // is the (sender, recipient) pair. In-memory only — a restart
+  // resets it, which is fine for a frequency limit. Never
+  // persisted, never a task budget.
+  const lastWakeBySender = new Map();
 
-  // Issue #2 — outbound envelope gate, shared by /send and /reply.
-  // Returns null when the text carries no envelope, { envelope,
-  // dispatch } when it carries a valid one to commit after a
-  // successful send, or { error } to reject with 409 before
-  // anything is sent. `place` is the settings place string.
-  function prepareOutboundEnvelope(text, place) {
-    const parsed = parseInvocationEnvelope(text);
-    if (!parsed.ok) return parsed.error === "no envelope" ? null : { error: parsed.error };
-    const envelope = parsed.envelope;
-    const loaded = loadSettings(settingsPath);
-    const resolved = resolveSettings(place, loaded);
-    const a2a = (resolved && resolved.a2a) || {};
-    const staticCheck = validateOutboundEnvelope(envelope, {
-      botId,
-      senderId: botId,
-      coordinatorId: a2a.coordinator_id || "",
-      workerIds: Array.isArray(a2a.worker_ids) ? a2a.worker_ids : [],
-      mode: a2a.mode,
-    });
-    if (!staticCheck.ok) return { error: staticCheck.error };
-    const max = Number.isInteger(a2a.max_invocations_per_task)
-      ? a2a.max_invocations_per_task
-      : 10;
-    const checked = checkOutboundInvocation(db, envelope, {
-      senderId: botId,
-      coordinatorId: a2a.coordinator_id || "",
-      maxInvocationsPerTask: max,
-    });
-    if (!checked.ok) return { error: checked.error };
-    return { envelope, dispatch: checked.dispatch };
-  }
-
-  function commitOutbound(envelope, dispatch) {
-    try {
-      const res = commitOutboundInvocation(db, envelope, {
-        senderId: botId,
-        recipientId: envelope.to,
-        dispatch,
-      });
-      if (!res.ok) log(`a2a: outbound commit failed: ${res.error}`);
-    } catch (err) {
-      log(`a2a: outbound commit failed: ${err.message}`);
+  // Explicit Wake — inbound peer-wake gate (issue #2, revised).
+  // Returns true to enqueue the bot message, false to drop it.
+  // Precedence follows #5: `who.replies = off` drops everything
+  // first; then the static peer check (configured peer + explicit
+  // @self, never @everyone, never a DM); then greeting
+  // suppression (a greeting-only wake carries no content); then
+  // the per-peer cooldown. A peer wake is addressed by
+  // definition, so `when-addressed` mode passes it. All
+  // rejections are silent drops (logged, never queued) — ordinary
+  // bot chat, greetings, mentions and replies stay passive.
+  // `resolved` is the per-place settings for the message.
+  function checkPeerWake(msg, resolved) {
+    if (resolved?.who?.replies === "off") return false;
+    const candidate = isPeerWakeCandidate(msg, resolved, botId);
+    if (!candidate.ok) {
+      log(`wake: dropped peer message from ${msg.sender_id}: ${candidate.reason}`);
+      return false;
     }
+    const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+    const suppressGreeting = resolved?.greeting?.suppress_unaddressed;
+    if (suppressGreeting !== false && !hasAttachments && isGreetingOnly(msg.text)) {
+      log(`wake: dropped greeting-only peer wake from ${msg.sender_id}`);
+      return false;
+    }
+    const cooldownSecs = Number.isInteger(resolved?.wake?.cooldown_secs)
+      ? resolved.wake.cooldown_secs
+      : 60;
+    if (
+      !wakeCooldownAdmit(lastWakeBySender, String(msg.sender_id), Math.floor(Date.now() / 1000), cooldownSecs)
+    ) {
+      log(`wake: dropped peer wake from ${msg.sender_id}: within cooldown (${cooldownSecs}s)`);
+      return false;
+    }
+    return true;
   }
 
   // -- Ingress: canonical message -> queue, with settings gating. --
@@ -760,15 +710,14 @@ export async function createServer(options = {}) {
     const resolved = resolveSettings(placeForRecord(record), loaded);
     const seenSet = getSeenGuildSenders(db);
     const seenInGuild = msg.sender_id != null && seenSet.has(String(msg.sender_id));
-    // Item 1: never queue another bot's messages — EXCEPT a valid
-    // agent-to-agent invocation envelope under an enabled a2a
-    // policy (issue #2). The default (a2a off) still produces
-    // zero wake for every bot message; decideEnqueue itself still
-    // hard-rejects bot senders for the human path.
-    let invocation = null;
+    // Item 1: never queue another bot's messages — EXCEPT an
+    // Explicit Wake (issue #2, revised): a configured peer
+    // explicitly @-ing this bot. The default (empty peer list)
+    // still produces zero wake for every bot message;
+    // decideEnqueue itself still hard-rejects bot senders for
+    // the human path.
     if (msg.sender_is_bot === true) {
-      invocation = checkBotInvocation(msg, resolved);
-      if (!invocation) return null;
+      if (!checkPeerWake(msg, resolved)) return null;
     } else if (!decideEnqueue(record, resolved, ownerId, seenInGuild, botId)) {
       return null;
     }
@@ -812,23 +761,6 @@ export async function createServer(options = {}) {
       downloadAttachments(db, inserted, attachmentsDir).catch((err) => {
         log(`attachment download failed: record=${inserted.id} error=${err.message}`);
       });
-    }
-    // Issue #2: persist the accepted invocation (dedupe + terminal
-    // state) and, for a result, mark the outstanding dispatch
-    // completed. A commit failure is logged, never fatal — the
-    // queue row is already in, and the invocation_id dedupe will
-    // catch a redelivery.
-    if (invocation) {
-      try {
-        const res = commitInboundInvocation(db, invocation.envelope, {
-          senderId: msg.sender_id,
-          recipientId: botId,
-          dispatch: invocation.dispatch,
-        });
-        if (!res.ok) log(`a2a: inbound commit failed: ${res.error}`);
-      } catch (err) {
-        log(`a2a: inbound commit failed: ${err.message}`);
-      }
     }
     return inserted;
   }
@@ -1305,25 +1237,18 @@ export async function createServer(options = {}) {
           return;
         }
         const platform = body.platform || "discord";
-        // Issue #2: an outbound invocation envelope is validated
-        // and fenced BEFORE sending — a rejected envelope (not the
-        // coordinator, unknown worker, duplicate, stale result,
-        // terminal task, exhausted budget) never leaves this
-        // server. The place is the target channel's.
-        const guildForPlace = config.guild_id ? String(config.guild_id) : null;
-        const sendPlace =
-          guildForPlace && channel
-            ? `channel:${guildForPlace}:${channel}`
-            : guildForPlace
-              ? `server:${guildForPlace}`
-              : "defaults";
-        const outbound = prepareOutboundEnvelope(body.text || "", sendPlace);
-        if (outbound && outbound.error) {
-          sendJson(res, 409, { ok: false, error: outbound.error });
+        // Explicit Wake (issue #2, revised): an optional
+        // `wake_targets` array is encoded as explicit `<@id>`
+        // mentions in the sent text, so the receiving side sees
+        // an explicit @ exactly like a human mention. A malformed
+        // list is a 400 and nothing is sent. Without it, this is
+        // an ordinary group message.
+        const encoded = encodeWakeTargets(body.text || "", body.wake_targets);
+        if (!encoded.ok) {
+          sendJson(res, 400, { ok: false, error: encoded.error });
           return;
         }
-        const [code, payload] = await sendThrough(platform, channel, body.text || "", { files });
-        if (code === 200 && outbound) commitOutbound(outbound.envelope, outbound.dispatch);
+        const [code, payload] = await sendThrough(platform, channel, encoded.text, { files });
         sendJson(res, code, code === 200 ? { ...payload, channel_id: channel } : payload);
         return;
       }
@@ -1356,15 +1281,15 @@ export async function createServer(options = {}) {
         return;
       }
       const platform = rec.platform || "discord";
-      // Issue #2: an outbound invocation envelope (a worker's
-      // result, usually sent as a reply to the task) is fenced
-      // BEFORE sending, same as /send.
-      const replyOutbound = prepareOutboundEnvelope(body.text || "", placeForRecord(rec));
-      if (replyOutbound && replyOutbound.error) {
-        sendJson(res, 409, { ok: false, error: replyOutbound.error });
+      // Explicit Wake (issue #2, revised): a reply may also
+      // carry `wake_targets`, encoded as explicit `<@id>`
+      // mentions in the reply text, same as /send.
+      const replyEncoded = encodeWakeTargets(body.text || "", body.wake_targets);
+      if (!replyEncoded.ok) {
+        sendJson(res, 400, { ok: false, error: replyEncoded.error });
         return;
       }
-      const [code, payload] = await sendThrough(platform, rec.channel_id, body.text || "", {
+      const [code, payload] = await sendThrough(platform, rec.channel_id, replyEncoded.text, {
         files,
         record: rec,
         recordId: rec.id,
@@ -1380,10 +1305,9 @@ export async function createServer(options = {}) {
         status: "replied",
         replied_at: now,
         updated_at: now,
-        reply_text: body.text || "",
+        reply_text: replyEncoded.text,
         claim_token: null,
       });
-      if (replyOutbound) commitOutbound(replyOutbound.envelope, replyOutbound.dispatch);
       sendJson(res, 200, { ok: true, id: rec.id, ...payload });
       return;
     }

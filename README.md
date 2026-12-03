@@ -247,8 +247,8 @@ a hint about which endpoint exists.
 | GET | `/status` | Queue counts (via `COUNT(*)`, never a full-table load), identity, `gateway_connected` (any transport connected), `token_present`, `queue_config`, `last_message_id`, `version` / `commit` of the running code. |
 | GET | `/settings` / `/settings/<place>` | Resolved `defaults` / `dms` / `server:*` / `channel:*` settings. |
 | GET | `/archive/<channel>?tail=N` | Tail of `<channel>.jsonl` (default 200, max 5000). |
-| POST | `/reply` `{in_reply_to, text, files?}` | Routes by the record's `platform`. Marks the record replied. Same text + reply target within 120s → `409`. |
-| POST | `/send` `{channel_id, text, files?, platform?}` | Default platform `discord`. |
+| POST | `/reply` `{in_reply_to, text, files?, wake_targets?}` | Routes by the record's `platform`. Marks the record replied. Same text + reply target within 120s → `409`. |
+| POST | `/send` `{channel_id, text, files?, platform?, wake_targets?}` | Default platform `discord`. `wake_targets` (array of bot ids) is encoded as explicit `<@id>` mentions — an Explicit Wake; without it, an ordinary group message. |
 | POST | `/ack` `{id}` | Marks a record acked. |
 | POST | `/dm` `{user_id, platform?}` | Opens a DM channel; returns its `channel_id`. |
 
@@ -263,6 +263,19 @@ knows where a message came from before claiming it:
 `records[]` with `id`, `channel_id`, `guild_id` (null for DMs),
 `is_dm`, `sender_id`, `mentioned_bot`, plus `by_channel`,
 `dm_count`, `guild_count`.
+
+### Explicit Wake and group talk
+
+Bot messages never wake anyone by default. A peer agent may
+wake this instance only with an explicit @, and only when its
+id is in the place's `wake.peer_ids` (`settings.json`, default
+`[]`); a per-peer cooldown (`wake.cooldown_secs`, default 60s)
+is the only rate limit. The protocol routes *attention*, not
+tasks — there is no coordinator, no task id, and no budget.
+See "Explicit wake" in `docs/wake-behavior.md`, and the
+behaviour the protocol does *not* decide — when to speak, when
+to stay silent, how to invite a member, how to avoid social
+loops — in the Group Talk Skill, `docs/group-talk.md`.
 
 ### The canonical Message (the contract every transport must keep)
 

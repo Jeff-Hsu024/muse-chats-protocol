@@ -22,13 +22,12 @@
  *   greeting.suppress_unaddressed  boolean (default true) —
  *     suppress greeting-only messages that are NOT addressed
  *     to this bot, guild channels only (issue #5)
- *   a2a.mode         off | coordinator (default off) — opt-in
- *     agent-to-agent invocation for this place (issue #2)
- *   a2a.coordinator_id  snowflake id of the bot allowed to
- *     dispatch tasks to this instance ("" = none)
- *   a2a.worker_ids   list of snowflake ids this instance (as
- *     coordinator) may dispatch to
- *   a2a.max_invocations_per_task  integer 1..1000 (default 10)
+ *   wake.peer_ids    list of snowflake ids of peer agents
+ *     allowed to wake this instance with an explicit @
+ *     (default [] = zero bot wake; issue #2, revised)
+ *   wake.cooldown_secs  integer 0..3600 (default 60) — per-peer
+ *     cooldown between accepted wakes; 0 disables it. A simple
+ *     frequency limit, not a task budget.
  *   style.length     brief | normal | detailed
  *   style.notes      string, clamped to 500 chars
  *   proactive.enabled  boolean
@@ -63,12 +62,7 @@ export const OWNER_USER_ID = "607091249920475157";
 export const DEFAULT_PLACE = {
   who: { replies: "conversational", dms_from: "shared-servers" },
   greeting: { suppress_unaddressed: true },
-  a2a: {
-    mode: "off",
-    coordinator_id: "",
-    worker_ids: [],
-    max_invocations_per_task: 10,
-  },
+  wake: { peer_ids: [], cooldown_secs: 60 },
   style: { length: "normal", notes: "" },
   proactive: { enabled: false },
   privacy: { memory: true },
@@ -89,16 +83,14 @@ const SCHEMA = {
     values: ["owners", "shared-servers", "anyone"],
   },
   "greeting.suppress_unaddressed": { kind: "boolean" },
-  // Agent-to-agent invocation (issue #2): opt-in per place,
-  // default off. mode=coordinator enables the structured
-  // invocation envelope for this place; coordinator_id is the one
-  // bot allowed to dispatch tasks to this instance, worker_ids
-  // are the bots this instance (as coordinator) may dispatch to,
-  // and max_invocations_per_task bounds one task's whole tree.
-  "a2a.mode": { kind: "enum", values: ["off", "coordinator"] },
-  "a2a.coordinator_id": { kind: "snowflake" },
-  "a2a.worker_ids": { kind: "id_list" },
-  "a2a.max_invocations_per_task": { kind: "int", min: 1, max: 1000 },
+  // Explicit Wake (issue #2, revised): peer agents allowed
+  // to wake this instance with an explicit @, and the
+  // per-peer cooldown between accepted wakes. Empty peer_ids
+  // (the default) means zero bot wake. There is no coordinator,
+  // no task, and no budget — coordination is a social role,
+  // not a setting (see docs/group-talk.md).
+  "wake.peer_ids": { kind: "id_list" },
+  "wake.cooldown_secs": { kind: "int", min: 0, max: 3600 },
   "style.length": { kind: "enum", values: ["brief", "normal", "detailed"] },
   "style.notes": { kind: "string", max: 500 },
   "proactive.enabled": { kind: "boolean" },
@@ -465,7 +457,10 @@ export function isGreetingOnly(text) {
  * Item 1+2 (2026-12-03, Chieh confirmed): bot senders never enqueue,
  * and a bot's @ never counts as addressed — the when-addressed check
  * below only ever sees human-authored records, because bot records
- * are rejected up front.
+ * are rejected up front. The one exception lives in server.mjs, not
+ * here: an Explicit Wake (issue #2, revised) — a peer agent in
+ * `wake.peer_ids` explicitly @-ing this bot — is checked by the
+ * server before this function and never reaches it.
  *
  * Addressing filters (2026-12-03, Chieh confirmed, record 59):
  * the bot's own identity is known at setup and passed in as `botId`
@@ -603,18 +598,12 @@ function plainSummary(place, key, value) {
       return value
         ? `${label} greeting-only messages that are not addressed to Twelve are suppressed.`
         : `${label} greeting-only messages are no longer suppressed.`;
-    case "a2a.mode":
-      return value === "coordinator"
-        ? `${label} agent-to-agent invocation is on (coordinator mode).`
-        : `${label} agent-to-agent invocation is off.`;
-    case "a2a.coordinator_id":
-      return value
-        ? `${label} will accept dispatched tasks from bot ${value}.`
-        : `${label} has no coordinator bot configured.`;
-    case "a2a.worker_ids":
-      return `${label} may dispatch tasks to ${Array.isArray(value) ? value.length : 0} worker bot(s).`;
-    case "a2a.max_invocations_per_task":
-      return `${label} allows at most ${value} invocations per task.`;
+    case "wake.peer_ids":
+      return `${label} accepts explicit wakes from ${Array.isArray(value) ? value.length : 0} peer bot(s).`;
+    case "wake.cooldown_secs":
+      return value === 0
+        ? `${label} has no cooldown between peer wakes.`
+        : `${label} waits ${value}s between accepted wakes from the same peer.`;
     case "style.length":
       return `${label} replies will be ${value} in length.`;
     case "style.notes":
