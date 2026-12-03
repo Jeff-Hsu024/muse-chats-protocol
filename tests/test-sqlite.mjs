@@ -18,14 +18,61 @@ const CHANNEL = "1354053893012848694";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-sqlite-"));
 const dbPath = path.join(home, "queue.db");
-// Copy the staging state.json (records 1-5) as the migration source.
-// It is a test fixture only — it is NOT copied into the repo.
-const stagingState = path.join(
-  os.homedir(),
-  "workspace/goals/twelve-discord-bot-in-jokernov-discord/gateway-staging/state.json",
+// Self-contained migration fixture (records 1-5), written into the
+// temp home as state.json. It used to be copied from a hard-coded
+// path on the author's machine (gateway-staging/state.json), which
+// does not exist anywhere else and made this test always fail.
+// The fixture satisfies every migration assertion below: ids 1-5,
+// statuses acked/replied/replied/replied/replied, record 2 with
+// claimed/replied times and reply text, a last_message_id, and one
+// recent send fingerprint.
+const T0 = 1764500000; // fixed epoch base, so times are deterministic
+const originalState = {
+  bot_username: "Ruler",
+  bot_id: BOT_ID,
+  next_id: 6,
+  last_message_id: "157790000000000005",
+  queue: [
+    {
+      id: 1, message_id: "157790000000000001", channel_id: CHANNEL, guild_id: GUILD,
+      is_dm: false, sender_id: OWNER, sender_name: "jokernov", text: "first message",
+      mentioned_bot: false, status: "acked", acked_at: T0 + 10,
+      created_at: T0, updated_at: T0 + 10,
+    },
+    {
+      id: 2, message_id: "157790000000000002", channel_id: CHANNEL, guild_id: GUILD,
+      is_dm: false, sender_id: OWNER, sender_name: "jokernov", text: "second message",
+      mentioned_bot: false, status: "replied", claimed_at: T0 + 20, replied_at: T0 + 30,
+      reply_text: "got it", created_at: T0 + 15, updated_at: T0 + 30,
+    },
+    {
+      id: 3, message_id: "157790000000000003", channel_id: CHANNEL, guild_id: GUILD,
+      is_dm: false, sender_id: OWNER, sender_name: "jokernov", text: "third message",
+      mentioned_bot: false, status: "replied", claimed_at: T0 + 40, replied_at: T0 + 50,
+      reply_text: "noted", created_at: T0 + 35, updated_at: T0 + 50,
+    },
+    {
+      id: 4, message_id: "157790000000000004", channel_id: CHANNEL, guild_id: GUILD,
+      is_dm: false, sender_id: OWNER, sender_name: "jokernov", text: "fourth message",
+      mentioned_bot: false, status: "replied", claimed_at: T0 + 60, replied_at: T0 + 70,
+      reply_text: "ok", created_at: T0 + 55, updated_at: T0 + 70,
+    },
+    {
+      id: 5, message_id: "157790000000000005", channel_id: CHANNEL, guild_id: GUILD,
+      is_dm: false, sender_id: OWNER, sender_name: "jokernov", text: "fifth message",
+      mentioned_bot: false, status: "replied", claimed_at: T0 + 80, replied_at: T0 + 90,
+      reply_text: "done", created_at: T0 + 75, updated_at: T0 + 90,
+    },
+  ],
+  recent_sends: [
+    { fp: "fixture-fp-1", channel_id: CHANNEL, record_id: 2, at: T0 + 30 },
+  ],
+};
+fs.writeFileSync(
+  path.join(home, "state.json"),
+  JSON.stringify(originalState, null, 1),
+  "utf-8",
 );
-fs.copyFileSync(stagingState, path.join(home, "state.json"));
-const originalState = JSON.parse(fs.readFileSync(stagingState, "utf-8"));
 
 const q = await import("../src/core/queue.mjs");
 

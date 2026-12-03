@@ -186,7 +186,12 @@ with `scripts/install-token.sh`); if it is enabled but no token
 is found, the server logs a warning and continues without
 Discord — it never exits for that. `settings.json` next to
 `config.json` holds the per-place reply settings (see
-`src/core/settings.mjs`).
+`src/core/settings.mjs`). `settings.example.json` at the repo root
+shows the shape: full `defaults`, a `dms` override, and one
+`channel:<guild>:<channel>` override — copy it to `settings.json`
+and edit it with the settings CLI (`node src/core/settings.mjs set
+<place> <key> <value>`), never from a chat message. A missing or
+invalid file fails safe to the built-in defaults.
 
 The wake poll interval has a runtime floor of 5 seconds:
 `wake.poll_interval_secs` below 5 is clamped to 5. Do not
@@ -201,7 +206,7 @@ a hint about which endpoint exists.
 | Method | Endpoint | Notes |
 | ------ | -------- | ----- |
 | GET | `/pending?limit=&is_dm=&channel_id=&platform=` | Claims pending records → `processing` (900s lease; expired claims are reclaimed first). Returns the claimed records as a JSON array. |
-| GET | `/status` | Queue counts (via `COUNT(*)`, never a full-table load), identity, `gateway_connected` (any transport connected), `token_present`, `queue_config`, `last_message_id`. |
+| GET | `/status` | Queue counts (via `COUNT(*)`, never a full-table load), identity, `gateway_connected` (any transport connected), `token_present`, `queue_config`, `last_message_id`, `version` / `commit` of the running code. |
 | GET | `/settings` / `/settings/<place>` | Resolved `defaults` / `dms` / `server:*` / `channel:*` settings. |
 | GET | `/archive/<channel>?tail=N` | Tail of `<channel>.jsonl` (default 200, max 5000). |
 | POST | `/reply` `{in_reply_to, text, files?}` | Routes by the record's `platform`. Marks the record replied. Same text + reply target within 120s → `409`. |

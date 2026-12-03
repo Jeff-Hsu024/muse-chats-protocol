@@ -6,7 +6,8 @@
  * registry) to the platform adapters and exposes the same HTTP API
  * the live Discord Gateway exposes, under /<bridge_token>/:
  *   GET  /pending   — claim pending queue records (900s lease)
- *   GET  /status    — counts, identity, queue/settings state
+ *   GET  /status    — counts, identity, queue/settings state,
+ *                      plus version / commit (see version.mjs)
  *   GET  /settings  — resolved per-place settings
  *   GET  /archive/<channel>?tail=N
  *   POST /reply     — { in_reply_to, text, files? }
@@ -84,6 +85,7 @@ import {
 } from "../core/settings.mjs";
 import { createTransport, listTransports } from "../core/transport.mjs";
 import { normalizeMessage, safeIdEqual } from "../core/message.mjs";
+import { getVersionInfo } from "./version.mjs";
 
 // Adapter imports register each platform in the core registry
 // (each adapter self-registers on load) and give us the factories.
@@ -438,6 +440,9 @@ export async function createServer(options = {}) {
   // addressing filters always use the confirmed identity).
   let botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
   const queueConfig = loadQueueConfig(config);
+  // Version/commit for the startup log and /status; never fatal when
+  // unavailable (live copies have no .git — see version.mjs).
+  const versionInfo = getVersionInfo(home);
 
   // Startup compact (log what it deleted; never fatal).
   try {
@@ -736,6 +741,8 @@ export async function createServer(options = {}) {
         }
       })();
       sendJson(res, 200, {
+        version: versionInfo.version,
+        commit: versionInfo.commit,
         bound: Boolean(config.guild_id && config.channel_id),
         guild_id: config.guild_id || null,
         channel_id: config.channel_id || null,
@@ -1026,6 +1033,7 @@ export async function createServer(options = {}) {
     dbPath,
     settingsPath,
     archiveDir,
+    versionInfo,
     enqueueMessage,
     close,
   };
@@ -1049,6 +1057,9 @@ async function main() {
     process.exit(1);
   }
   const ctx = await createServer({ home, config });
+  log(
+    `version=${ctx.versionInfo.version ?? "unknown"} commit=${ctx.versionInfo.commit ? ctx.versionInfo.commit.slice(0, 7) : "unknown"}`,
+  );
   const port = Number(config.api_port || DEFAULT_API_PORT);
   ctx.httpServer.listen(port, "0.0.0.0", () => {
     log(`HTTP API listening on 0.0.0.0:${port} (home=${home})`);

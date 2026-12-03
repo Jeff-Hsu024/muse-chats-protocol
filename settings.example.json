@@ -1,0 +1,34 @@
+{
+  "channel:1354053893012848691:1354053893012848694": {
+    "who": {
+      "replies": "when-addressed"
+    }
+  },
+  "defaults": {
+    "limits": {
+      "per_day": 200
+    },
+    "media": {
+      "enabled": true
+    },
+    "privacy": {
+      "memory": true
+    },
+    "proactive": {
+      "enabled": false
+    },
+    "style": {
+      "length": "normal",
+      "notes": ""
+    },
+    "who": {
+      "dms_from": "shared-servers",
+      "replies": "conversational"
+    }
+  },
+  "dms": {
+    "who": {
+      "dms_from": "owners"
+    }
+  }
+}
