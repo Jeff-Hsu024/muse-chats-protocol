@@ -330,10 +330,12 @@ Platform ingress models, for reference:
   translate between one platform's native objects and canonical
   Messages, and own that platform's connection.
 - **App** (`src/app/server.mjs`) is the composition root.
-- **Discord ingress** still runs via the Gateway WebSocket in
-  `src/transports/discord/gateway.mjs` as a separate process (see
-  Known limits). The REST side (identity check, sending, opening
-  DMs) lives in `src/transports/discord/adapter.mjs`.
+- **Discord ingress** lives in `src/transports/discord/
+  ingress.mjs` (Gateway WebSocket: Hello/heartbeat/Identify/
+  Resume) and is wired through the Discord adapter into the
+  server's queue — `server.mjs` is the single live process
+  (REST + ingress + HTTP API). The legacy standalone
+  `gateway.mjs` is kept only as a reference (see Known limits).
 - **Wake**: `hooks/discord_bridge_pending.sh` reads `queue.db`
   read-only and wakes the worker only when a pending message
   exists.
@@ -357,18 +359,19 @@ next extraction steps.
 
 ## Known limits
 
-- **Discord ingress still runs via `src/transports/discord/gateway.mjs`
-  as a separate process.** The Gateway WebSocket (Hello/heartbeat/
-  Identify/Resume, `MESSAGE_CREATE` → queue) has not been folded
-  into `server.mjs` yet; `server.mjs` owns the REST side and the
-  HTTP API. The adapter's `deliverCanonical()` is the wiring point
-  for folding ingress in later.
+- **Discord ingress is now part of `server.mjs`** (extracted
+  2026-12-03): the Gateway WebSocket lives in
+  `src/transports/discord/ingress.mjs` and is wired through the
+  adapter (`deliverCanonical()`) into the server's queue, so
+  `server.mjs` is the single live process. The legacy standalone
+  `gateway.mjs` (`src/transports/discord/gateway.mjs`) is kept
+  only as a reference — do not run it.
 - **`/pending`, `/reply`, and `/ack` in `server.mjs` use targeted
   SQL** (`claimPending` / `getRecordById` / `updateRecord` plus
   small prepared statements) and never load the full table. The
   legacy `gateway.mjs` still has its own internal queue/settings
-  and a full-table `loadState()` — the next extraction step is to
-  move its ingress onto the core queue and delete the duplicate.
+  and a full-table `loadState()` — it is not used by the live
+  path.
 - **The token lives in `bot_token.txt` (mode 600), installed from
   the user's uploaded token file.** Do not use the Secure Vault
   for the Discord token: its credential replacement is broken

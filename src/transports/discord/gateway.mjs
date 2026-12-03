@@ -8,12 +8,15 @@
  * queue (SQLite) and settings (settings.mjs/settings.json) — kept intact
  * so Discord behaviour is identical to the live gateway.
  *
- * Next extraction step (not done here): rewire it onto
- * src/core/queue.mjs and src/core/settings.mjs, and wire its
- * MESSAGE_CREATE ingress into src/transports/discord/adapter.mjs
- * via the adapter's deliverCanonical() method, so ingress flows
- * through the shared transport interface instead of its own queue.
- * Do not edit the code below except for that extraction.
+ * EXTRACTION DONE (2026-12-03): the Gateway WebSocket ingress now
+ * lives in src/transports/discord/ingress.mjs (WebSocket client +
+ * session lifecycle) and is wired into src/transports/discord/
+ * adapter.mjs, which maps MESSAGE_CREATE to canonical Messages and
+ * hands them to src/app/server.mjs's enqueueMessage via the
+ * adapter's deliverCanonical(). server.mjs is now the single live
+ * process (REST + ingress + HTTP API). This file is kept only as a
+ * reference for the extraction — do not run it, and do not edit the
+ * code below.
  */
 /**
  * Discord Gateway client for Twelve — long-lived, push-based, OpenClaw-style.

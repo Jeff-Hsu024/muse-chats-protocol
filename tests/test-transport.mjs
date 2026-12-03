@@ -399,11 +399,15 @@ test("discord: connect verifies identity, send/reply/openDm use REST", async () 
     token: "fake-token",
     bot_id: BOT_ID,
     fetch: fetchImpl,
+    // REST-only here: the Gateway WebSocket ingress is covered by
+    // tests/test-ingress.mjs against a local mock gateway.
+    ingress: false,
   });
   assert.equal(t.platform, "discord");
   assert.equal(t.isConnected(), false);
   await t.connect();
   assert.equal(t.isConnected(), true);
+  assert.equal(t.isGatewayConnected(), false);
   assert.equal(calls[0].url, "https://discord.com/api/v10/users/@me");
   assert.equal(calls[0].init.headers.Authorization, "Bot fake-token");
 

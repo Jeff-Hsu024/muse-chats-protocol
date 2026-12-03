@@ -35,13 +35,15 @@ GATEWAY_HOME="${GATEWAY_HOME:-${BRIDGE_HOME:-$HOME/workspace/goals/twelve-discor
 DB="$GATEWAY_HOME/queue.db"
 CONFIG="$GATEWAY_HOME/config.json"
 
-# --- Gateway supervisor: zero-token recovery after a VM restart ---
+# --- Server supervisor: zero-token recovery after a VM restart ---
 # A Muse VM can be restarted or replaced at any time. The only thing
-# lost is the running Gateway process: the code, config, token file,
+# lost is the running server process: the code, config, token file,
 # queue and settings all live under ~/workspace and survive. Every
-# poll, make sure the Gateway is running; if it is not, restart it
+# poll, make sure the server is running; if it is not, restart it
 # right here, in this script — no agent wake, no token use. A
 # restart that keeps failing is the only thing that wakes anyone.
+# The live process is src/app/server.mjs (REST + Discord Gateway
+# ingress + HTTP API), started via scripts/recover.sh.
 # Backoff: at most one start attempt per 60s; wake after 5 failed
 # attempts in a row. Dry runs never start anything.
 SUPERVISOR_STATE="$HOME/hooks/state/discord-gateway"
@@ -54,7 +56,7 @@ gateway_running() {
   if [ -r "$GATEWAY_HOME/gateway.pid" ]; then
     pid="$(cat "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true)"
   fi
-  if [ -n "$pid" ] && [ -d "/proc/$pid" ] && grep -q "gateway.mjs" "/proc/$pid/cmdline" 2>/dev/null; then
+  if [ -n "$pid" ] && [ -d "/proc/$pid" ] && grep -q "server.mjs" "/proc/$pid/cmdline" 2>/dev/null; then
     return 0
   fi
   # No valid pidfile (e.g. started by hand before pidfiles existed):
@@ -62,22 +64,22 @@ gateway_running() {
   # instead of starting a duplicate. The pattern is built from the
   # expanded path at runtime, so it cannot match this script.
   local found=""
-  found="$(pgrep -f "node $GATEWAY_HOME/gateway.mjs" 2>/dev/null | head -n 1 || true)"
+  found="$(pgrep -f "node $GATEWAY_HOME/src/app/server.mjs" 2>/dev/null | head -n 1 || true)"
   if [ -n "$found" ] && [ -d "/proc/$found" ]; then
     echo "$found" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
     return 0
   fi
-  # Also accept a Gateway started with a relative path (node
-  # gateway.mjs) from inside the gateway home: match by working
-  # directory + cmdline, which a stray matching command line from
-  # another directory cannot satisfy.
+  # Also accept a server started with a relative path (node
+  # src/app/server.mjs) from inside the gateway home: match by
+  # working directory + cmdline, which a stray matching command
+  # line from another directory cannot satisfy.
   local p cmdline
-  for p in $(pgrep -f "gateway.mjs" 2>/dev/null || true); do
+  for p in $(pgrep -f "server.mjs" 2>/dev/null || true); do
     [ -d "/proc/$p" ] || continue
     [ "$(readlink "/proc/$p/cwd" 2>/dev/null || true)" = "$GATEWAY_HOME" ] || continue
     cmdline="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
     case "$cmdline" in
-      *node*gateway.mjs*)
+      *node*server.mjs*)
         echo "$p" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
         return 0
         ;;
@@ -101,8 +103,8 @@ else
       echo "$now" > "$LAST_ATTEMPT" 2>/dev/null || true
       if [ -x "$GATEWAY_HOME/recover.sh" ]; then
         "$GATEWAY_HOME/recover.sh" "$GATEWAY_HOME" >/dev/null 2>&1 || true
-      elif command -v node >/dev/null 2>&1 && [ -f "$GATEWAY_HOME/gateway.mjs" ]; then
-        GATEWAY_HOME="$GATEWAY_HOME" env -u DISCORD_BOT_TOKEN nohup node "$GATEWAY_HOME/gateway.mjs" >> "$GATEWAY_HOME/gateway.log" 2>&1 &
+      elif command -v node >/dev/null 2>&1 && [ -f "$GATEWAY_HOME/src/app/server.mjs" ]; then
+        GATEWAY_HOME="$GATEWAY_HOME" env -u DISCORD_BOT_TOKEN nohup node "$GATEWAY_HOME/src/app/server.mjs" >> "$GATEWAY_HOME/gateway.log" 2>&1 &
         echo $! > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
       fi
       sleep 2

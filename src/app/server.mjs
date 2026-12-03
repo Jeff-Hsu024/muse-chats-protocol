@@ -107,6 +107,8 @@ export const DEFAULT_BOT_ID = "1577877116727590912";
 export const DEFAULT_API_PORT = 29302;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB download cap, same as live
+const MAX_FILENAME_CHARS = 100;
 const SEEN_GUILD_SENDERS_CAP = 5000;
 
 const KNOWN_ENDPOINTS = new Set([
@@ -251,6 +253,73 @@ function archiveReadTail(archiveDir, channel, limit) {
 }
 
 // ---------------------------------------------------------------------------
+// Inbound attachments: download after the queue insert (legacy
+// ordering — the record is visible before any download finishes),
+// then update the stored attachments in place. Same 10 MB cap and
+// 60s timeout as the legacy gateway.
+// ---------------------------------------------------------------------------
+
+function sanitizeFilename(name) {
+  const cleaned = String(name || "file")
+    .replace(/[/\\?%*:|"<>]/g, "_")
+    .replace(/[\x00-\x1f\x7f]/g, "_")
+    .replace(/^\.+/, "_")
+    .trim() || "file";
+  return cleaned.slice(0, MAX_FILENAME_CHARS);
+}
+
+async function downloadAttachment(att, messageId, attachmentsDir) {
+  if (!att.url) {
+    att.note = "download_error";
+    return att;
+  }
+  if (att.size != null && att.size > MAX_ATTACHMENT_BYTES) {
+    att.note = "attachment_skipped_over_limit";
+    return att;
+  }
+  try {
+    const resp = await fetch(att.url, { signal: AbortSignal.timeout(60000) });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const contentLength = resp.headers.get("content-length");
+    if (contentLength !== null && Number(contentLength) > MAX_ATTACHMENT_BYTES) {
+      att.note = "attachment_skipped_over_limit";
+      return att;
+    }
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.length > MAX_ATTACHMENT_BYTES) {
+      att.note = "attachment_skipped_over_limit";
+      return att;
+    }
+    fs.mkdirSync(attachmentsDir, { recursive: true });
+    const localPath = path.join(
+      attachmentsDir,
+      `${messageId}_${sanitizeFilename(att.filename)}`,
+    );
+    fs.writeFileSync(localPath, buf);
+    att.local_path = localPath;
+    att.downloaded = true;
+  } catch (err) {
+    att.note = "download_error";
+    att.downloaded = false;
+    log(`attachment download failed: message=${messageId} file=${att.filename} error=${err.message}`);
+  }
+  return att;
+}
+
+async function downloadAttachments(db, record, attachmentsDir) {
+  const atts = Array.isArray(record.attachments) ? record.attachments : [];
+  if (!atts.length) return record;
+  for (const att of atts) {
+    await downloadAttachment(att, record.message_id, attachmentsDir);
+  }
+  return updateRecord(db, {
+    ...record,
+    attachments: atts,
+    updated_at: Math.floor(Date.now() / 1000),
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Send files: resolve to paths inside the home dir only
 // ---------------------------------------------------------------------------
 
@@ -352,7 +421,11 @@ export async function createServer(options = {}) {
   const bridgeToken = config.bridge_token || "";
   const dbPath = config.db_path
     ? path.resolve(home, config.db_path)
-    : path.resolve(process.env.TWELVE_DB_PATH || process.env.GATEWAY_DB_PATH || "./queue.db");
+    : path.resolve(
+        process.env.TWELVE_DB_PATH ||
+          process.env.GATEWAY_DB_PATH ||
+          path.join(home, "queue.db"),
+      );
   const db = options.db || openDb(dbPath);
   const settingsPath = path.join(home, "settings.json");
   const dbDir = path.dirname(path.resolve(dbPath));
@@ -439,6 +512,14 @@ export async function createServer(options = {}) {
       reply_to: record.reply_to,
       attachments: record.attachments,
     });
+    // Attachments download after the insert (legacy ordering), then
+    // the stored attachments are updated in place. Fire-and-forget:
+    // a slow download never blocks enqueueing or the HTTP API.
+    if (Array.isArray(inserted.attachments) && inserted.attachments.length) {
+      downloadAttachments(db, inserted, attachmentsDir).catch((err) => {
+        log(`attachment download failed: record=${inserted.id} error=${err.message}`);
+      });
+    }
     return inserted;
   }
 
@@ -449,12 +530,17 @@ export async function createServer(options = {}) {
     let transportConfig = { ...(enabled[platform] || {}) };
     delete transportConfig.enabled;
     if (platform === "discord") {
-      const token = readBotToken(home);
-      if (!token) {
-        log("discord transport enabled but no bot token found (bot_token.txt or DISCORD_BOT_TOKEN); continuing without discord");
-        continue;
-      }
-      transportConfig = { token, bot_id: botId, ...transportConfig };
+      // Pass the token when present plus a provider that re-reads
+      // bot_token.txt: the transport waits while no token is
+      // configured and restarts the Gateway session on rotation,
+      // the legacy gatewayLoop behaviour. Never skip the transport
+      // for a missing token — the HTTP API must come up regardless.
+      transportConfig = {
+        token: readBotToken(home),
+        tokenProvider: () => readBotToken(home),
+        bot_id: botId,
+        ...transportConfig,
+      };
     }
     let transport;
     try {
@@ -615,23 +701,37 @@ export async function createServer(options = {}) {
     if (req.method === "GET" && endpoint === "status") {
       const counts = queueCounts(db);
       const loaded = loadSettings(settingsPath);
-      const gatewayConnected = [...transports.values()].some((t) => {
+      // Gateway liveness is the WebSocket READY state when the
+      // transport reports it (Discord), else the generic connected
+      // flag. Legacy /status fields are kept verbatim.
+      const gatewayState = (t) => {
         try {
+          if (typeof t.isGatewayConnected === "function") return t.isGatewayConnected();
           return t.isConnected();
         } catch {
           return false;
         }
-      });
+      };
+      const gatewayConnected = [...transports.values()].some(gatewayState);
       const discord = transports.get("discord");
+      const gatewayFatal = (() => {
+        try {
+          return discord && typeof discord.isGatewayFatal === "function"
+            ? discord.isGatewayFatal()
+            : false;
+        } catch {
+          return false;
+        }
+      })();
       sendJson(res, 200, {
         bound: Boolean(config.guild_id && config.channel_id),
         guild_id: config.guild_id || null,
         channel_id: config.channel_id || null,
         bot_id: getMeta(db, "bot_id") || botId,
         bot_username: getMeta(db, "bot_username"),
-        discord_active: discord ? discord.isConnected() : false,
+        discord_active: discord ? gatewayState(discord) : false,
         gateway_connected: gatewayConnected,
-        gateway_fatal: false,
+        gateway_fatal: gatewayFatal,
         token_present: readBotToken(home) !== null,
         queue_total: counts.total,
         queue_pending: counts.pending,
@@ -640,6 +740,7 @@ export async function createServer(options = {}) {
         queue_dm_pending: counts.dm_pending,
         queue_guild_pending: counts.guild_pending,
         settings_loaded: loaded.loaded,
+        settings_error: loaded.error ?? null,
         queue_db: queueDbInfo(db),
         queue_config: queueConfig,
         last_message_id: getMeta(db, "last_message_id"),
@@ -660,6 +761,7 @@ export async function createServer(options = {}) {
         sendJson(res, 200, {
           ok: true,
           loaded: loaded.loaded,
+          error: loaded.error ?? null,
           defaults: resolveSettings("defaults", loaded),
           dms: resolveSettings("dms", loaded),
           server,
@@ -677,6 +779,7 @@ export async function createServer(options = {}) {
       sendJson(res, 200, {
         ok: true,
         loaded: loaded.loaded,
+        error: loaded.error ?? null,
         place: placeParam,
         settings: resolveSettings(placeParam, loaded),
       });
@@ -723,6 +826,22 @@ export async function createServer(options = {}) {
       const channelFilter = url.searchParams.has("channel_id")
         ? url.searchParams.get("channel_id")
         : null;
+      // Legacy parity: idle_only=1 claims only when no record in
+      // the channel is currently processing (requires channel_id).
+      const idleOnly = url.searchParams.get("idle_only") || "0";
+      if ((idleOnly !== "0" && idleOnly !== "1") || (idleOnly === "1" && channelFilter === null)) {
+        sendJson(res, 400, { ok: false, error: "idle_only requires a valid channel_id" });
+        return;
+      }
+      if (idleOnly === "1") {
+        const busy = db
+          .prepare("SELECT 1 FROM messages WHERE channel_id = ? AND status = 'processing' LIMIT 1")
+          .get(channelFilter);
+        if (busy) {
+          sendJson(res, 200, []);
+          return;
+        }
+      }
       const now = Math.floor(Date.now() / 1000);
       // Reclaim expired 900s leases first, then claim pending —
       // both targeted SQL, never a full-table load.

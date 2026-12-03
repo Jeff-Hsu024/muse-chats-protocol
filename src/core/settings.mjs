@@ -192,22 +192,22 @@ function emptyPlaces() {
 
 /**
  * Load settings fresh from disk. No caching, no side effects.
- * Returns { loaded: boolean, places, path } where `places` maps place
+ * Returns { loaded: boolean, places, path, error } where `places` maps place
  * strings to override objects (defaults is always fully populated).
- * Missing/unreadable/invalid file -> built-in defaults, loaded:false.
- * A parseable file with some invalid entries -> loaded:true, the bad
- * entries are dropped and the rest apply.
+ * Missing/unreadable/invalid file -> built-in defaults, loaded:false,
+ * error set to the reason. A parseable file with some invalid entries
+ * -> loaded:true, error:null, the bad entries are dropped and the rest apply.
  */
 export function loadSettings(filePath) {
   const file = settingsPath(filePath);
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch {
-    return { loaded: false, places: emptyPlaces(), path: file };
+  } catch (err) {
+    return { loaded: false, places: emptyPlaces(), path: file, error: err?.message ?? "unreadable settings file" };
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { loaded: false, places: emptyPlaces(), path: file };
+    return { loaded: false, places: emptyPlaces(), path: file, error: "settings.json is not an object" };
   }
   const places = emptyPlaces();
   if (raw.defaults && typeof raw.defaults === "object") {
@@ -224,7 +224,7 @@ export function loadSettings(filePath) {
     if (!isValidPlace(place)) continue;
     places[place] = validatePlaceOverrides(place, overrides);
   }
-  return { loaded: true, places, path: file };
+  return { loaded: true, places, path: file, error: null };
 }
 
 /**

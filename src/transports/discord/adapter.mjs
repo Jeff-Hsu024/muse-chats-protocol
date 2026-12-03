@@ -1,19 +1,25 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
+import {
+  createGatewayClient,
+  DEFAULT_GATEWAY_URL,
+  DEFAULT_INTENTS,
+} from "./ingress.mjs";
+
 /**
  * Discord transport adapter for Twelve.
  *
  * Implements the shared transport interface:
  *   { platform, connect(), disconnect(), send(destination, text, opts),
  *     reply(message, text, opts), openDm(userId), onMessage(handler),
- *     isConnected() }
+ *     isConnected(), isGatewayConnected(), isGatewayFatal() }
  *
- * Ingress is NOT owned here: message intake comes from the Discord
- * Gateway WebSocket in ./gateway.mjs (MESSAGE_CREATE -> queue). This
- * adapter owns the REST side (identity check, sending, opening DMs)
- * and the raw-Discord <-> canonical-Message mapping. The gateway wires
- * its ingress into this adapter later via deliverCanonical().
+ * Ingress is owned here via ./ingress.mjs: connect() starts the
+ * Discord Gateway WebSocket (MESSAGE_CREATE -> mapDiscordMessageToCanonical
+ * -> the onMessage handler). This adapter also owns the REST side
+ * (identity check, sending, opening DMs) and the raw-Discord <->
+ * canonical-Message mapping.
  *
  * Canonical Message shape (see task contract):
  *   { platform, platform_message_id, channel_id, server_id, is_dm,
@@ -22,12 +28,23 @@ import path from "node:path";
  * All ids are STRINGS — Discord snowflakes exceed the JS safe integer,
  * so never Number() them.
  *
- * config: { token, bot_id, api_base?, fetch? }
- *   token    Bot token WITHOUT the "Bot " prefix (added at send time).
- *   bot_id   Bot user id string (for the mention check); filled in from
- *            GET /users/@me on connect() when not supplied.
- *   api_base Default https://discord.com/api/v10
- *   fetch    Optional fetch implementation override (used by tests).
+ * config: { token, tokenProvider, bot_id, api_base?, fetch?,
+ *           gateway_url?, ingress?, log? }
+ *   token         Bot token WITHOUT the "Bot " prefix (added at send time).
+ *   tokenProvider () => current token (or null). When given, the
+ *                 Gateway loop re-reads the token, waits while none
+ *                 is configured, and restarts on rotation — the
+ *                 legacy gatewayLoop behaviour.
+ *   bot_id        Bot user id string (for the mention check); filled in from
+ *                 GET /users/@me on connect() when not supplied.
+ *   api_base      Default https://discord.com/api/v10
+ *   fetch         Optional fetch implementation override (used by tests).
+ *   gateway_url   Gateway WebSocket URL override (default
+ *                 wss://gateway.discord.gg/?v=10&encoding=json).
+ *                 Tests point it at a local mock gateway (ws://).
+ *   ingress       Set false to skip the Gateway WebSocket (REST-only
+ *                 transport, e.g. unit tests of the send path).
+ *   log           Optional log sink.
  */
 
 // Registration with the shared core registry (src/core/transport.mjs).
@@ -159,27 +176,42 @@ export function mapCanonicalToDiscordSend(message, text) {
 }
 
 export function createDiscordTransport(config = {}) {
-  const token = config.token;
+  const fixedToken = config.token ?? null;
+  const tokenProvider =
+    typeof config.tokenProvider === "function" ? config.tokenProvider : null;
   const apiBase = (config.api_base ?? DISCORD_API_BASE).replace(/\/$/, "");
   const fetchImpl =
     config.fetch ?? (typeof fetch === "function" ? fetch : null);
+  const log =
+    typeof config.log === "function"
+      ? config.log
+      : (msg) => console.log(`[discord] ${msg}`);
   let botId = config.bot_id == null ? null : String(config.bot_id);
   let connected = false;
   let handler = null;
+  let gatewayClient = null;
+
+  /** Current token: fixed config value, else the provider (rotation-aware). */
+  function currentToken() {
+    return fixedToken ?? tokenProvider?.() ?? null;
+  }
 
   function requireFetch() {
     if (!fetchImpl) throw new Error("Discord transport: no fetch available");
     return fetchImpl;
   }
 
-  async function api(path, { method = "GET", body } = {}) {
+  async function api(path, { method = "GET", body, signal } = {}) {
+    const t = currentToken();
+    if (!t) throw new Error("Discord transport: token missing");
     const res = await requireFetch()(`${apiBase}${path}`, {
       method,
       headers: {
-        Authorization: `Bot ${token}`,
+        Authorization: `Bot ${t}`,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
@@ -225,7 +257,7 @@ export function createDiscordTransport(config = {}) {
       `${apiBase}/channels/${channelId}/messages`,
       {
         method: "POST",
-        headers: { Authorization: `Bot ${token}` },
+        headers: { Authorization: `Bot ${currentToken()}` },
         body: form,
       },
     );
@@ -241,22 +273,80 @@ export function createDiscordTransport(config = {}) {
   const transport = {
     platform: "discord",
 
+    /**
+     * Start the transport: verify identity over REST (best-effort —
+     * a 401 here does not throw, the Gateway confirms the token on
+     * Identify, like the legacy gatewayLoop), fetch the Gateway URL
+     * (best-effort, default on failure), then start the Gateway
+     * WebSocket ingress loop in the background and resolve. The loop
+     * waits when no token is configured yet (tokenProvider) and
+     * restarts on token rotation; connect() itself never blocks on
+     * READY, so the HTTP API comes up even while Discord is still
+     * connecting. Throws only when no token source exists at all.
+     */
     async connect() {
-      if (!token) {
+      if (!currentToken() && !tokenProvider) {
         throw new Error("Discord transport: token missing");
       }
-      const me = await api("/users/@me");
-      if (me?.id != null) botId = String(me.id);
+      let me = null;
+      if (currentToken()) {
+        try {
+          me = await api("/users/@me", { signal: AbortSignal.timeout(15000) });
+          if (me?.id != null) botId = String(me.id);
+        } catch (err) {
+          log(`discord identity check failed: ${err.message}; gateway will confirm on Identify`);
+        }
+      }
+      let gatewayUrl = config.gateway_url || DEFAULT_GATEWAY_URL;
+      if (currentToken()) {
+        try {
+          const info = await api("/gateway/bot", { signal: AbortSignal.timeout(15000) });
+          if (info?.url) gatewayUrl = info.url;
+        } catch {
+          log("GET /gateway/bot failed; using default gateway URL");
+        }
+      }
+      if (config.ingress !== false) {
+        gatewayClient = createGatewayClient({
+          getToken: () => currentToken(),
+          gatewayUrl,
+          intents: config.intents ?? DEFAULT_INTENTS,
+          log,
+          onMessageCreate: (msg) => {
+            transport.deliverCanonical(msg);
+          },
+          onReady: ({ user } = {}) => {
+            if (user?.id != null && !botId) botId = String(user.id);
+          },
+        });
+        gatewayClient.start();
+      }
       connected = true;
       return me;
     },
 
     disconnect() {
+      try {
+        gatewayClient?.stop();
+      } catch {
+        /* ignore */
+      }
+      gatewayClient = null;
       connected = false;
     },
 
     isConnected() {
       return connected;
+    },
+
+    /** True once the Gateway WebSocket is READY/RESUMED. */
+    isGatewayConnected() {
+      return gatewayClient ? gatewayClient.isConnected() : false;
+    },
+
+    /** True after a fatal close code (e.g. 4004) stopped reconnecting. */
+    isGatewayFatal() {
+      return gatewayClient ? gatewayClient.isFatal() : false;
     },
 
     onMessage(nextHandler) {
@@ -294,7 +384,7 @@ export function createDiscordTransport(config = {}) {
       if (!channelId) {
         throw new Error("Discord transport send: destination.channel_id missing");
       }
-      if (!token) throw new Error("Discord transport: token missing");
+      if (!currentToken()) throw new Error("Discord transport: token missing");
       const files = opts.files ?? [];
       if (files.length > 0) {
         // Fail fast on oversize files before sending chunk 1.
@@ -337,7 +427,7 @@ export function createDiscordTransport(config = {}) {
 
     /** Open (or fetch) a DM channel with a user; returns channel id string. */
     async openDm(userId) {
-      if (!token) throw new Error("Discord transport: token missing");
+      if (!currentToken()) throw new Error("Discord transport: token missing");
       const channel = await api("/users/@me/channels", {
         method: "POST",
         body: { recipient_id: String(userId) },

@@ -17,8 +17,8 @@ platform, and what is still unfinished.
    <platform>/            message.mjs         discord_bridge_
    adapter.mjs            transport.mjs       pending.sh
    (+ discord/            queue.mjs           (read-only wake
-    gateway.mjs,          settings.mjs         check on the
-    separate process)                          queue)
+    ingress.mjs:          settings.mjs         check on the
+    Gateway WebSocket)                          queue)
 ```
 
 Dependencies point one way: `app` → `transports` → `core`.
@@ -125,21 +125,18 @@ back to (`placeForMessage`).
 
 ## Known limits / follow-ups
 
-- **Full-table `loadState()` still exists in the Discord legacy
-  Gateway path.** `src/transports/discord/gateway.mjs` keeps its
-  own internal queue/settings and a full-table `loadState()` /
-  `saveState()` shim, and its `/pending` / `/reply` / `/ack`
-  handlers still use it (bounded in practice by
-  `terminal_cap` + retention, but still a full-table load).
-  `server.mjs` avoids it entirely — all of its queue access is
-  targeted SQL via `claimPending` / `getRecordById` /
-  `updateRecord` / `queueCounts` (see the comment at the top of
-  `server.mjs`). Next extraction step: move Gateway ingress onto
-  the core queue (`enqueueMessage` + `deliverCanonical`) and
-  delete the duplicate queue/settings code in `gateway.mjs`.
-- **Discord ingress still runs via `gateway.mjs` as a separate
-  process** (Gateway WebSocket). `server.mjs` owns the REST side
-  and the HTTP API only.
+- **Discord ingress is now part of `server.mjs`** (extracted
+  2026-12-03): `src/transports/discord/ingress.mjs` holds the
+  Gateway WebSocket client (Hello/heartbeat/Identify/Resume,
+  CONNECT-tunnel proxy, token wait, fatal-4004 handling) and the
+  adapter wires `MESSAGE_CREATE` → `deliverCanonical()` →
+  `server.mjs`'s `enqueueMessage` on the core queue. `server.mjs`
+  is the single live process. `src/transports/discord/gateway.mjs`
+  is kept only as a legacy reference for the extraction — do not
+  run it. Its full-table `loadState()` / `saveState()` shims are
+  not used by the live path; `server.mjs` queue access is targeted
+  SQL via `claimPending` / `getRecordById` / `updateRecord` /
+  `queueCounts` (see the comment at the top of `server.mjs`).
 - **Telegram / LINE / WeChat are stubs** (mapping done, transport
   methods throw `not implemented yet`).
 - **Snowflake ids as strings** — see the contract above.
