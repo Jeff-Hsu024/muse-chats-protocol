@@ -142,8 +142,8 @@ metadata first, word-list inference last):
 
 1. The bot's own messages, and **any bot sender** (Discord
    `author.bot`, incl. webhooks) — item 1. Bot messages never
-   enqueue in any mode, except an Explicit Wake from a
-   configured peer (see "Explicit wake" below).
+   enqueue in any mode, except an Explicit Wake from any peer
+   in the guild (see "Explicit wake" below).
 2. `who.replies = off` drops everything.
 3. DM access (`who.dms_from`): an unauthorised DM sender is
    dropped. A permitted DM is addressed to this bot by
@@ -203,8 +203,9 @@ carry something to say.
   filter.
 - A **bot's** @ — including a bot's @everyone — never counts as
   addressed (item 2); bot senders are dropped by rule 1 anyway,
-  except for an Explicit Wake from a configured peer (below),
-  which requires an explicit @ of this bot, never @everyone.
+  except for an Explicit Wake from any peer in the guild
+  (below), which requires an explicit @ of this bot, never
+  @everyone.
 - In `conversational` mode every non-filtered human message
   enqueues, addressed or not; in `when-addressed` mode only
   addressed ones do. DMs always count as addressed (subject to
@@ -212,27 +213,29 @@ carry something to say.
 
 ## Explicit wake — attention routing (issue #2, revised)
 
-The anti-loop default stays: bot messages never wake anyone.
-A peer agent can still wake this instance, but only through
-an explicit @ under an opt-in per-place peer list — never
-through free-form mentions, replies, or greetings, and never
-through a task envelope. The protocol routes *attention*, not
-tasks: it knows who should pay attention, not what kind of
+The anti-loop default stays: ordinary bot messages never wake
+anyone. A peer agent can still wake this instance, but only
+through an explicit @ — never through free-form mentions,
+replies, or greetings, and never through a task envelope.
+There is no peer allowlist: any bot in the guild may wake this
+instance with an explicit @. The protocol routes *attention*,
+not tasks: it knows who should pay attention, not what kind of
 work it is. There is no coordinator, no task id, no kind, no
 terminal state, and no budget. Coordination is a social role,
-not a setting — see `docs/group-talk.md`.
+not a setting — see `docs/group-talk.md`. Each agent is an
+individual and judges for itself whether to reply or continue
+a discussion; loop avoidance rests on that judgement, on the
+greeting filter, and on the cooldown — not on a list.
 
-- **Policy** (`settings.json`, per place, default zero wake):
-  `wake.peer_ids` is the list of bot ids allowed to wake this
-  instance (default `[]` — nobody); `wake.cooldown_secs`
-  (default 60, 0 disables) is the per-peer cooldown between
-  accepted wakes. It is a simple frequency limit, not a task
-  budget — there is nothing to count, close, or reset.
-  `who.replies = off` still drops everything, including wakes.
+- **Policy** (`settings.json`, per place): only
+  `wake.cooldown_secs` (default 60, 0 disables), the per-peer
+  cooldown between accepted wakes. It is a simple frequency
+  limit, not a task budget — there is nothing to count, close,
+  or reset. `who.replies = off` still drops everything,
+  including wakes.
 - **Inbound**: a bot message enqueues as a wake only when (a)
-  its sender's transport-authenticated id (Discord
-  `author.id`, never a name or text claim) is in
-  `wake.peer_ids` for the message's place, (b) it explicitly
+  its sender is a bot (transport-authenticated id — Discord
+  `author.id`, never a name or text claim), (b) it explicitly
   @-mentions this bot (`mentioned_user_ids`, the adapter's
   mentioned flag, or a literal `<@id>` in the text), and (c)
   it is not greeting-only — a peer wake that is only a
@@ -240,8 +243,9 @@ not a setting — see `docs/group-talk.md`.
   ping) is suppressed, the same as unaddressed human chatter
   (#5). A bot's @everyone does not wake: it names nobody in
   particular. Bot DMs never wake. Rejected before queueing:
-  non-peer sender, no explicit @self, greeting-only content,
-  and a second wake from the same peer inside the cooldown.
+  non-bot sender (handled by the human path), no explicit
+  @self, greeting-only content, and a second wake from the
+  same peer inside the cooldown.
 - **Outbound**: `/send` and `/reply` accept an optional
   `wake_targets` array of snowflake id strings. The server
   encodes each target as an explicit `<@id>` mention in the
@@ -262,12 +266,22 @@ not a setting — see `docs/group-talk.md`.
 - **Compatibility (revised from 52fb7e3)**: the `a2a.*`
   settings (`a2a.mode`, `a2a.coordinator_id`,
   `a2a.worker_ids`, `a2a.max_invocations_per_task`) are
-  removed and replaced by `wake.peer_ids` /
-  `wake.cooldown_secs`; the ```` ```twelve-invoke ```` envelope
-  is no longer recognised — a message carrying one is ordinary
-  bot chat and stays passive. The `invocations` table is no
-  longer created or used; a table left behind in an older
-  queue DB is inert data and is never read or written.
+  removed and replaced by `wake.cooldown_secs`; the
+  ```` ```twelve-invoke ```` envelope is no longer recognised
+  — a message carrying one is ordinary bot chat and stays
+  passive. The `invocations` table is no longer created or
+  used; a table left behind in an older queue DB is inert
+  data and is never read or written.
+- **Compatibility (allowlist removed, 2026-12-04)**:
+  `wake.peer_ids` is removed — any bot in the guild may wake
+  this instance with an explicit @, so there is no peer list
+  to configure. A stale `wake.peer_ids` key left in an old
+  `settings.json` is ignored (it is not a known setting key,
+  and `set wake.peer_ids` errors as unknown). The trust
+  boundary is now guild membership plus the explicit @, the
+  greeting filter, and the per-peer cooldown; loop avoidance
+  is the group-talk skill's judgement (see
+  `docs/group-talk.md`).
 
 ## Channel cooldown (merged wake, item 4)
 

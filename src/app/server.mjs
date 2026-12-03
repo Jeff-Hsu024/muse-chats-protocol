@@ -45,18 +45,19 @@
  *
  * Explicit Wake / attention routing (issue #2, revised): the
  * protocol routes attention, not tasks. A bot message enqueues
- * only as a peer wake — its sender's transport-authenticated id
- * is in the place's `wake.peer_ids`, and the message explicitly
- * @-mentions this bot (a bot's @everyone does not wake). A
- * greeting-only peer wake is suppressed like any other greeting
- * (#5), and a per-peer cooldown (`wake.cooldown_secs`, default
- * 60s) is the only rate limit — no envelope, no task id, no
- * terminal state, no budget, no coordinator. The default (empty
- * peer list) stays zero wake for bot messages. Outbound,
- * `/send` / `/reply` accept an optional `wake_targets` array of
- * snowflake strings, encoded as explicit `<@id>` mentions in
- * the sent text; without it a send is an ordinary group
- * message. See src/core/wake.mjs and docs/wake-behavior.md.
+ * only as a peer wake — any bot in the guild explicitly
+ * @-mentions this bot (a bot's @everyone does not wake).
+ * There is no peer allowlist: guild membership plus the
+ * explicit @, the greeting filter, and the per-peer cooldown
+ * (`wake.cooldown_secs`, default 60s) are the trust boundary
+ * and the only rate limit — no envelope, no task id, no
+ * terminal state, no budget, no coordinator. A greeting-only
+ * peer wake is suppressed like any other greeting (#5).
+ * Outbound, `/send` / `/reply` accept an optional
+ * `wake_targets` array of snowflake strings, encoded as
+ * explicit `<@id>` mentions in the sent text; without it a
+ * send is an ordinary group message. See src/core/wake.mjs
+ * and docs/wake-behavior.md.
  *
  * Queue access here uses TARGETED SQL via the queue.mjs helpers
  * (claimPending / getRecordById / updateRecord / queueCounts /
@@ -609,13 +610,14 @@ export async function createServer(options = {}) {
   // Explicit Wake — inbound peer-wake gate (issue #2, revised).
   // Returns true to enqueue the bot message, false to drop it.
   // Precedence follows #5: `who.replies = off` drops everything
-  // first; then the static peer check (configured peer + explicit
-  // @self, never @everyone, never a DM); then greeting
-  // suppression (a greeting-only wake carries no content); then
-  // the per-peer cooldown. A peer wake is addressed by
-  // definition, so `when-addressed` mode passes it. All
-  // rejections are silent drops (logged, never queued) — ordinary
-  // bot chat, greetings, mentions and replies stay passive.
+  // first; then the static wake check (bot sender with an
+  // explicit @self, never @everyone, never a DM — no peer list,
+  // any bot in the guild may wake); then greeting suppression
+  // (a greeting-only wake carries no content); then the
+  // per-peer cooldown. A peer wake is addressed by definition,
+  // so `when-addressed` mode passes it. All rejections are
+  // silent drops (logged, never queued) — ordinary bot chat,
+  // greetings, mentions and replies stay passive.
   // `resolved` is the per-place settings for the message.
   function checkPeerWake(msg, resolved) {
     if (resolved?.who?.replies === "off") return false;
@@ -711,11 +713,11 @@ export async function createServer(options = {}) {
     const seenSet = getSeenGuildSenders(db);
     const seenInGuild = msg.sender_id != null && seenSet.has(String(msg.sender_id));
     // Item 1: never queue another bot's messages — EXCEPT an
-    // Explicit Wake (issue #2, revised): a configured peer
-    // explicitly @-ing this bot. The default (empty peer list)
-    // still produces zero wake for every bot message;
-    // decideEnqueue itself still hard-rejects bot senders for
-    // the human path.
+    // Explicit Wake (issue #2, revised): any bot in the guild
+    // explicitly @-ing this bot. There is no peer allowlist;
+    // ordinary bot chat without an explicit @self still never
+    // queues; decideEnqueue itself still hard-rejects bot
+    // senders for the human path.
     if (msg.sender_is_bot === true) {
       if (!checkPeerWake(msg, resolved)) return null;
     } else if (!decideEnqueue(record, resolved, ownerId, seenInGuild, botId)) {

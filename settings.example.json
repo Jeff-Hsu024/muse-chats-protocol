@@ -6,8 +6,7 @@
   },
   "defaults": {
     "wake": {
-      "cooldown_secs": 60,
-      "peer_ids": []
+      "cooldown_secs": 60
     },
     "greeting": {
       "suppress_unaddressed": true

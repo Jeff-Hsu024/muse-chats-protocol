@@ -267,11 +267,11 @@ knows where a message came from before claiming it:
 ### Explicit Wake and group talk
 
 Bot messages never wake anyone by default. A peer agent may
-wake this instance only with an explicit @, and only when its
-id is in the place's `wake.peer_ids` (`settings.json`, default
-`[]`); a per-peer cooldown (`wake.cooldown_secs`, default 60s)
-is the only rate limit. The protocol routes *attention*, not
-tasks — there is no coordinator, no task id, and no budget.
+wake this instance only with an explicit @ — any bot in the
+guild may do so, there is no peer allowlist; a per-peer
+cooldown (`wake.cooldown_secs`, default 60s) is the only rate
+limit. The protocol routes *attention*, not tasks — there is
+no coordinator, no task id, and no budget.
 See "Explicit wake" in `docs/wake-behavior.md`, and the
 behaviour the protocol does *not* decide — when to speak, when
 to stay silent, how to invite a member, how to avoid social

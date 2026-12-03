@@ -3,20 +3,28 @@
  *
  * The protocol routes attention, not tasks. A peer agent wakes
  * this instance by sending an ordinary Discord message that
- * explicitly @-mentions this bot, from an id this instance
- * trusts (its configured peer list). There is no envelope, no
- * task id, no kind, no terminal state, no budget, and no
- * coordinator: any peer may wake any peer, and coordination is
- * a social role (see docs/group-talk.md), not a setting.
+ * explicitly @-mentions this bot. There is no allowlist, no
+ * envelope, no task id, no kind, no terminal state, no budget,
+ * and no coordinator: any peer may wake any peer, and
+ * coordination is a social role (see docs/group-talk.md), not
+ * a setting. Each agent is an individual and judges for itself
+ * whether to reply or continue a discussion.
+ *
+ * Trust boundary (no allowlist): the only bots that can reach
+ * this instance are the ones in the guild, and only an explicit
+ * @ of this bot counts as a wake. Loop prevention is the
+ * group-talk skill's judgement, the greeting filter (a
+ * greeting-only / ack-only wake carries no content), and the
+ * per-(sender, recipient) cooldown — not a list.
  *
  * Inbound admission (checked by server.mjs, in the #5
  * precedence order):
  *   - `who.replies = off` drops everything, including wakes.
  *   - Bot DMs never wake (a DM is addressed to the bot by
  *     definition, but only for human senders).
- *   - The sender's transport-authenticated id must be in the
- *     place's `wake.peer_ids`. An empty list means zero bot wake
- *     (the default).
+ *   - The sender must be a bot (its transport-authenticated
+ *     id, never a name or text claim) — any bot in the guild
+ *     may wake; there is no peer list to be on.
  *   - The message must explicitly @ this bot
  *     (`mentioned_user_ids`, the `mentioned` / `mentioned_bot`
  *     flag, or a literal `<@id>` in the text). A bot's
@@ -81,6 +89,11 @@ export function mentionsSelf(record, botId) {
   // The adapter's mentioned flag is only derived for human
   // senders, so for bot senders it is normally false — but a
   // canonical record (or a queue record) may already carry it.
+  // A bare flag must not count when the message @everyone: the
+  // flag is also set by @everyone, which names nobody in
+  // particular. An explicit @self would already have returned
+  // true above via mentioned_user_ids or a literal `<@id>`.
+  if (record.mention_everyone === true) return false;
   if (record.mentioned === true || record.mentioned_bot === true) return true;
   return false;
 }
@@ -91,9 +104,13 @@ export function mentionsSelf(record, botId) {
  * { ok: true } or { ok: false, reason }.
  *
  * `settings` is the resolved per-place settings for the
- * message's place; `botId` is this instance's own id.
+ * message's place; it is no longer consulted here — there is no
+ * peer list, so admission depends only on the message and this
+ * instance's id. The parameter is kept so callers and tests do
+ * not change shape. `botId` is this instance's own id.
  */
 export function isPeerWakeCandidate(record, settings, botId) {
+  void settings;
   if (!record || typeof record !== "object") return { ok: false, reason: "no record" };
   const isDm = record.is_dm === true || record.kind === "dm";
   if (isDm) return { ok: false, reason: "bot DMs never wake" };
@@ -103,12 +120,7 @@ export function isPeerWakeCandidate(record, settings, botId) {
     (record.author != null && typeof record.author === "object" && record.author.bot === true);
   if (!senderIsBot) return { ok: false, reason: "not a bot sender" };
   const sender = record.sender_id != null ? String(record.sender_id) : "";
-  const peers = Array.isArray(settings?.wake?.peer_ids)
-    ? settings.wake.peer_ids.map(String)
-    : [];
-  if (!sender || !peers.includes(sender)) {
-    return { ok: false, reason: "sender is not a configured peer" };
-  }
+  if (!sender) return { ok: false, reason: "no sender id" };
   if (!mentionsSelf(record, botId)) {
     return { ok: false, reason: "no explicit @ of this bot" };
   }

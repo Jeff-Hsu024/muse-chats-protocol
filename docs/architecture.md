@@ -85,11 +85,12 @@ back to (`placeForMessage`).
 3. `enqueueMessage()` drops the bot's own messages (discord:
    `sender_id === bot_id`) and any other bot sender's messages
    (`sender_is_bot`, Discord `author.bot` — item 1, 2026-12-03),
-   EXCEPT an Explicit Wake from a configured peer (issue #2,
-   revised — a peer in `wake.peer_ids` explicitly @-ing this
-   bot, with substantive content, once per cooldown; see
-   "Explicit wake" in docs/wake-behavior.md and the Group Talk
-   Skill in docs/group-talk.md), dedupes on `(message_id,
+   EXCEPT an Explicit Wake from any peer (issue #2,
+   revised — any bot in the guild explicitly @-ing this
+   bot, with substantive content, once per cooldown; there is
+   no peer allowlist; see "Explicit wake" in
+   docs/wake-behavior.md and the Group Talk Skill in
+   docs/group-talk.md), dedupes on `(message_id,
    platform)`, loads settings fresh, resolves them for the
    message's place, and applies `decideEnqueue` (`who.replies`,
    plus the DM policy `who.dms_from` against the owner id and

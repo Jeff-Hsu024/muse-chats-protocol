@@ -9,15 +9,15 @@
  * gateways with a mock REST fetch, so no real Discord, no live
  * queue.db, no port 29302.
  *
- * Covers: peer wake with explicit @self enqueues; non-peer bot
- * blocked; peer bot without @self blocked; peer bot @everyone
- * does not wake; duplicate message id deduped; per-pair
- * cooldown drops a rapid second wake and admits one after it
- * (short configured cooldown, real clock, no long sleeps);
- * greeting-only peer wake suppressed; human @ and DM routing
- * intact; bot DMs blocked; default (empty peer_ids) = zero bot
- * wake; /send wake_targets encodes as an explicit mention (and
- * a malformed list is a 400); a multi-instance peer-to-peer
+ * Covers: any bot with an explicit @self enqueues (no peer
+ * list — a stranger bot wakes exactly like a known peer); a bot
+ * without @self blocked; a bot @everyone does not wake;
+ * duplicate message id deduped; per-pair cooldown drops a rapid
+ * second wake and admits one after it (short configured
+ * cooldown, real clock, no long sleeps); greeting-only peer wake
+ * suppressed; human @ and DM routing intact; bot DMs blocked;
+ * /send wake_targets encodes as an explicit mention (and a
+ * malformed list is a 400); a multi-instance peer-to-peer
  * exchange (wake -> reply waking back -> ordinary reply wakes
  * nobody, and a rapid second wake is cooled down).
  */
@@ -353,21 +353,42 @@ test("wake: mentionsSelf needs an explicit @ of this bot, never @everyone", () =
   assert.equal(mentionsSelf({ text: `hey <@!${PEER_A}>, look` }, PEER_A), true);
   assert.equal(mentionsSelf({ mentioned_bot: true, text: "hi" }, PEER_A), true);
   assert.equal(mentionsSelf({ mention_everyone: true, text: "@everyone hi" }, PEER_A), false);
+  // A bare mentioned flag set by @everyone must not count as
+  // an explicit @self, even when a canonical record carries
+  // the flag (the adapter sets it for @everyone too).
+  assert.equal(
+    mentionsSelf({ mentioned: true, mention_everyone: true, mentioned_user_ids: [], text: "@everyone hi" }, PEER_A),
+    false,
+  );
+  assert.equal(
+    mentionsSelf({ mentioned_bot: true, mention_everyone: true, mentioned_user_ids: [PEER_B], text: "@everyone hi" }, PEER_A),
+    false,
+  );
+  // But an explicit @self alongside @everyone still counts.
+  assert.equal(
+    mentionsSelf({ mentioned: true, mention_everyone: true, mentioned_user_ids: [PEER_A], text: "@everyone hi" }, PEER_A),
+    true,
+  );
   assert.equal(mentionsSelf({ mentioned_user_ids: [PEER_B], text: "hi" }, PEER_A), false);
   assert.equal(mentionsSelf({ text: "hi" }, PEER_A), false);
   assert.equal(mentionsSelf(null, PEER_A), false);
 });
 
-test("wake: peer candidate needs a configured peer, a guild message, and an explicit @self", () => {
-  const settings = { wake: { peer_ids: [PEER_B], cooldown_secs: 60 } };
+test("wake: any bot sender with an explicit @self is a candidate — no peer list", () => {
+  const settings = { wake: { cooldown_secs: 60 } };
   const base = { is_dm: false, sender_is_bot: true, sender_id: PEER_B, text: `<@${PEER_A}> check this`, mentioned_user_ids: [PEER_A] };
   assert.equal(isPeerWakeCandidate(base, settings, PEER_A).ok, true);
-  assert.equal(isPeerWakeCandidate({ ...base, sender_id: STRANGER }, settings, PEER_A).ok, false);
+  // A bot this instance has never met wakes exactly like a
+  // known peer: there is no allowlist to be on.
+  assert.equal(isPeerWakeCandidate({ ...base, sender_id: STRANGER }, settings, PEER_A).ok, true);
   assert.equal(isPeerWakeCandidate({ ...base, mentioned_user_ids: [PEER_B] }, settings, PEER_A).ok, false);
   assert.equal(isPeerWakeCandidate({ ...base, mention_everyone: true, mentioned_user_ids: [] }, settings, PEER_A).ok, false);
   assert.equal(isPeerWakeCandidate({ ...base, is_dm: true }, settings, PEER_A).ok, false);
   assert.equal(isPeerWakeCandidate({ ...base, sender_is_bot: false }, settings, PEER_A).ok, false);
-  assert.equal(isPeerWakeCandidate(base, { wake: { peer_ids: [], cooldown_secs: 60 } }, PEER_A).ok, false);
+  assert.equal(isPeerWakeCandidate({ ...base, sender_id: "" }, settings, PEER_A).ok, false);
+  // The settings argument is no longer consulted at all.
+  assert.equal(isPeerWakeCandidate(base, undefined, PEER_A).ok, true);
+  assert.equal(isPeerWakeCandidate(base, { wake: { peer_ids: [PEER_B] } }, PEER_A).ok, true);
 });
 
 test("wake: cooldown admits once, drops inside the window, admits after it", () => {
@@ -405,8 +426,8 @@ test("wake: encodeWakeTargets appends explicit mentions, validates ids", () => {
 // Server: inbound gate
 // ---------------------------------------------------------------------------
 
-test("wake: peer @self enqueues; non-peer, no-@, @everyone, duplicate, greeting-only do not", async () => {
-  const inst = await startInstance({ botId: PEER_A, wake: { peer_ids: [PEER_B], cooldown_secs: 60 } });
+test("wake: any bot @self enqueues; no-@, @everyone, duplicate, greeting-only do not", async () => {
+  const inst = await startInstance({ botId: PEER_A, wake: { cooldown_secs: 60 } });
   try {
     // 1. Peer wake with explicit @self enqueues (mentions array).
     deliver(inst, guildMessage({
@@ -430,8 +451,11 @@ test("wake: peer @self enqueues; non-peer, no-@, @everyone, duplicate, greeting-
     await sleep(300);
     assert.equal(rowCount(inst), 1, "duplicate message id did not queue twice");
 
-    // 3. Non-peer bot with an explicit @self: blocked.
+    // 3. A bot this instance has never met, with an explicit
+    // @self: wakes exactly like a known peer — no allowlist.
     deliver(inst, guildMessage({ authorId: STRANGER, bot: true, content: `<@${PEER_A}> hey, check this` }));
+    await waitFor(() => (rowCount(inst, "pending") === 2 ? true : null));
+    assert.equal(rowCount(inst, "pending"), 2);
     // 4. Peer bot without an explicit @self: blocked.
     deliver(inst, guildMessage({ authorId: PEER_B, bot: true, content: "just chatting in the channel" }));
     // 5. Peer bot @everyone (no @self): does not wake.
@@ -439,14 +463,14 @@ test("wake: peer @self enqueues; non-peer, no-@, @everyone, duplicate, greeting-
     // 6. Greeting-only peer wake: suppressed, no content to act on.
     deliver(inst, guildMessage({ authorId: PEER_B, bot: true, content: `<@${PEER_A}> 早安` }));
     await sleep(300);
-    assert.equal(rowCount(inst), 1, "rejected peer messages did not queue");
+    assert.equal(rowCount(inst), 2, "rejected peer messages did not queue");
   } finally {
     await inst.close();
   }
 });
 
 test("wake: per-pair cooldown drops a rapid second wake and admits one after it", async () => {
-  const inst = await startInstance({ botId: PEER_A, wake: { peer_ids: [PEER_B], cooldown_secs: 2 } });
+  const inst = await startInstance({ botId: PEER_A, wake: { cooldown_secs: 2 } });
   try {
     deliver(inst, guildMessage({ authorId: PEER_B, bot: true, content: `<@${PEER_A}> first question?` }));
     await waitFor(() => (rowCount(inst, "pending") === 1 ? true : null));
@@ -464,17 +488,19 @@ test("wake: per-pair cooldown drops a rapid second wake and admits one after it"
   }
 });
 
-test("wake: default (empty peer_ids) is zero bot wake; human @ and DM routing intact; bot DMs blocked", async () => {
-  const inst = await startInstance({ botId: PEER_A, wake: { peer_ids: [], cooldown_secs: 60 } });
+test("wake: no peer list at all — any bot @self wakes; human @ and DM routing intact; bot DMs blocked", async () => {
+  const inst = await startInstance({ botId: PEER_A, wake: { cooldown_secs: 60 } });
   try {
-    // A peer bot @-ing us: nothing queues with no peers configured.
+    // A peer bot @-ing us enqueues with no list configured.
     deliver(inst, guildMessage({ authorId: PEER_B, bot: true, content: `<@${PEER_A}> are you there?` }));
+    await waitFor(() => (rowCount(inst, "pending") === 1 ? true : null));
+    // A bot without an explicit @self still does not wake.
     deliver(inst, guildMessage({ authorId: PEER_B, bot: true, content: "hello" }));
     await sleep(300);
-    assert.equal(rowCount(inst), 0, "empty peer list wakes nobody");
+    assert.equal(rowCount(inst), 1, "bot without @self did not wake");
     // A human @ still queues exactly once.
     deliver(inst, guildMessage({ authorId: OWNER_ID, bot: false, content: `hello <@${PEER_A}>, is the queue working?` }));
-    await waitFor(() => (rowCount(inst, "pending") === 1 ? true : null));
+    await waitFor(() => (rowCount(inst, "pending") === 2 ? true : null));
     // A human DM still queues.
     deliver(inst, guildMessage({
       authorId: OWNER_ID,
@@ -483,7 +509,7 @@ test("wake: default (empty peer_ids) is zero bot wake; human @ and DM routing in
       guildId: null,
       channelId: DM_CHANNEL_ID,
     }));
-    await waitFor(() => (rowCount(inst, "pending") === 2 ? true : null));
+    await waitFor(() => (rowCount(inst, "pending") === 3 ? true : null));
     // A bot DM never wakes, even from a peer.
     deliver(inst, guildMessage({
       authorId: PEER_B,
@@ -493,7 +519,7 @@ test("wake: default (empty peer_ids) is zero bot wake; human @ and DM routing in
       channelId: DM_CHANNEL_ID,
     }));
     await sleep(300);
-    assert.equal(rowCount(inst), 2, "bot DM did not wake");
+    assert.equal(rowCount(inst), 3, "bot DM did not wake");
   } finally {
     await inst.close();
   }
@@ -504,7 +530,7 @@ test("wake: default (empty peer_ids) is zero bot wake; human @ and DM routing in
 // ---------------------------------------------------------------------------
 
 test("wake: /send wake_targets encodes as an explicit mention; malformed list is a 400", async () => {
-  const inst = await startInstance({ botId: PEER_A, wake: { peer_ids: [PEER_B], cooldown_secs: 60 } });
+  const inst = await startInstance({ botId: PEER_A, wake: { cooldown_secs: 60 } });
   try {
     const res = await apiPost(inst.port, "send", {
       channel_id: CHANNEL_ID,
@@ -550,8 +576,8 @@ test("wake: /send wake_targets encodes as an explicit mention; malformed list is
 // ---------------------------------------------------------------------------
 
 test("wake: peer-to-peer exchange across two instances — wake, reply waking back, then silence", async () => {
-  const instA = await startInstance({ botId: PEER_A, wake: { peer_ids: [PEER_B], cooldown_secs: 60 } });
-  const instB = await startInstance({ botId: PEER_B, wake: { peer_ids: [PEER_A], cooldown_secs: 60 } });
+  const instA = await startInstance({ botId: PEER_A, wake: { cooldown_secs: 60 } });
+  const instB = await startInstance({ botId: PEER_B, wake: { cooldown_secs: 60 } });
   try {
     // 1. A wakes B through /send wake_targets.
     const send = await apiPost(instA.port, "send", {

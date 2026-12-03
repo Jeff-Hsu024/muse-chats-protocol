@@ -90,13 +90,15 @@ it. The skill must:
 
 ## What the protocol guarantees, and what it does not
 
-The protocol guarantees: only configured peers can wake this
+The protocol guarantees: any bot in the guild can wake this
 instance, only with an explicit @, only with substantive
 content (a greeting-only wake is suppressed), and only once
-per cooldown window. It does not guarantee that a wake is
-welcome, timely, or worth answering — that judgement is the
-skill's, every single time.
+per cooldown window. There is no peer list — the boundary is
+guild membership plus the explicit @. It does not guarantee
+that a wake is welcome, timely, or worth answering — that
+judgement is the skill's, every single time.
 
 If the group starts looping, the fix is in behaviour (this
-skill) or in the peer list / cooldown in `settings.json` —
-never in a new task state machine.
+skill) or in the cooldown in `settings.json` — never in a new
+task state machine, and never in a peer list: the skill is
+the loop control.
