@@ -11,9 +11,11 @@
   "owner_user_id": "OWNER_USER_ID",
   "queue": {
     "archive_retention_days": 0,
+    "claim_lease_seconds": 900,
     "full_vacuum_deleted_threshold": 100,
     "full_vacuum_size_mb": 10,
     "hook_wake_limit": 100,
+    "lease_recovery_interval_secs": 60,
     "sends_retention_secs": 600,
     "terminal_cap": 1000,
     "terminal_retention_days": 7

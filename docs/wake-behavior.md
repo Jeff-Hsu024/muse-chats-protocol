@@ -67,20 +67,72 @@ claim:
 
 - The worker claims with `GET /<bridge_token>/pending` (optional
   `limit`, `channel_id`, `is_dm`, `platform` filters). Claiming
-  flips rows to `processing` with `claimed_at = now` — a **900
-  second lease**. Only the claimer replies; everyone else sees the
-  row as taken.
+  flips rows to `processing` with `claimed_at = now` and a fresh
+  **claim token** (`claim_token`, a UUID) — a **900 second lease**
+  by default (`queue.claim_lease_seconds`). Only the claimer
+  replies; everyone else sees the row as taken. Each claim bumps
+  `claim_generation`, so a re-claimed record is distinguishable
+  from a never-claimed one.
 - Before each claim, expired leases are reclaimed: a `processing`
-  row whose `claimed_at` is older than 900s (or null) returns to
-  `pending`, so a crashed worker never strands a message.
+  row whose `claimed_at` is older than the lease (or null) returns
+  to `pending` with its token cleared, so a crashed worker never
+  strands a message. The reclaim runs **before** the `idle_only`
+  busy check, so an expired row cannot block the call that would
+  recover it; only a genuinely active claim counts as busy.
+- The server also reclaims expired leases on its own timer
+  (`queue.lease_recovery_interval_secs`, default 60s), so a
+  crashed worker's record becomes eligible for wake again even
+  when no new user message arrives and nobody polls. The hook
+  stays read-only: it only ever polls `/pending` and wakes on
+  what the server returns.
 - `GET /pending?channel_id=<id>&idle_only=1` claims only when no
   row in that channel is currently `processing` — the "one
   conversation at a time per channel" mode. `idle_only=1` without
   `channel_id` is a 400.
 - A reply (`POST /reply`) marks the row `replied`; `POST /ack`
-  marks it `acked` without sending. Terminal rows are compacted
-  away by retention (see `queue` config), never while pending or
-  processing.
+  marks it `acked` without sending. Both must present the
+  record's current `claim_token` (see fencing below). Terminal
+  rows are compacted away by retention (see `queue` config),
+  never while pending or processing.
+
+## Delivery and idempotency contract (issue #3)
+
+- **Delivery is at-least-once, not exactly-once.** The transport
+  (Discord) cannot guarantee a message is sent exactly once: a
+  worker can crash after the send succeeds but before the record
+  is marked `replied`, and the reclaimed record will then be
+  claimed and replied to again. Workers must treat a duplicate
+  reply as possible and keep replies idempotent where it matters
+  (the 120s duplicate-send window in `sendThrough` is a
+  best-effort guard, not a guarantee).
+- **Retries are unbounded but fenced.** An expired lease is
+  reclaimed to `pending` and re-claimed by the next poll or
+  recovery tick, with a fresh token and a bumped generation.
+  There is no retry cap: a record that keeps crashing its worker
+  keeps becoming eligible, and is never deleted by recovery —
+  pending/processing records are never compacted away.
+- **Completion fencing (compare-and-set by token).** `POST
+  /reply` and `POST /ack` check the claim before acting:
+  - the record is `processing`, or `pending` after a reclaim
+    (`claim_generation > 0`): the caller must present the
+    current `claim_token`; a stale or missing token is a **409**
+    and nothing is sent. A stale claimant can never complete a
+    record another claimant now owns.
+  - the record is already terminal (`replied`/`acked`): the call
+    is an idempotent **200 `{ duplicate: true }`** — no second
+    reply is sent and no state changes. Two workers racing to
+    complete the same record therefore produce at most one
+    reply; the loser gets either a 409 (not the owner) or a 200
+    duplicate (already terminal).
+  - the record is `pending` and was never claimed
+    (`claim_generation = 0`): a completion without a token is
+    still allowed, for workers that reply without claiming.
+- **Crash-after-send ambiguity.** If the worker sent the reply
+  and then crashed before marking the record, the record is
+  reclaimed and the next claimant may reply again. This is the
+  at-least-once case above — the fence prevents two *live*
+  claimants from both completing, but it cannot un-send a reply
+  whose completion never landed.
 
 ## What never reaches the queue (enqueue gate)
 

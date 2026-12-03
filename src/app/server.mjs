@@ -5,19 +5,25 @@
  * Wires the platform-neutral core (queue, settings, transport
  * registry) to the platform adapters and exposes the same HTTP API
  * the live Discord Gateway exposes, under /<bridge_token>/:
- *   GET  /pending   — claim pending queue records (900s lease)
+ *   GET  /pending   — claim pending queue records (900s lease,
+ *                      claim_token per claim; issue #3)
  *   GET  /status    — counts, identity, queue/settings state,
  *                      plus version / commit (see version.mjs)
  *   GET  /settings  — resolved per-place settings
  *   GET  /archive/<channel>?tail=N
- *   POST /reply     — { in_reply_to, text, files? }
+ *   POST /reply     — { in_reply_to, text, files?, claim_token? }
  *   POST /send      — { channel_id, text, files?, platform? }
- *   POST /ack       — { id }
+ *   POST /ack       — { id, claim_token? }
  *   POST /dm        — { user_id, platform? }
  *   POST /typing    — { channel_id, platform? }
  * /reply and /send answer with the full chunk list
  * (message_id = first chunk, message_ids = every chunk) so a
  * multi-chunk send can be confirmed complete.
+ * Claiming returns a claim_token per record; /reply and /ack on a
+ * claimed (or reclaimed) record must present it — a stale token
+ * is a 409, and a retried terminal completion is an idempotent
+ * 200 { duplicate: true } that sends nothing (issue #3; see
+ * docs/wake-behavior.md "Delivery and idempotency contract").
  * Anything else (including a missing/wrong bridge token) is a
  * uniform 404 — never 401, never a hint about which endpoint exists.
  *
@@ -78,6 +84,7 @@ import {
   queueDbInfo,
   insertRecord,
   claimPending,
+  reclaimExpiredClaims,
   getRecordById,
   updateRecord,
   rowToRecord,
@@ -433,14 +440,34 @@ function findRecord(db, ref) {
   return row ? rowToRecord(row) : null;
 }
 
-function reclaimExpiredClaims(db, now) {
-  const info = db
-    .prepare(
-      "UPDATE messages SET status = 'pending', claimed_at = NULL " +
-        "WHERE status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)",
-    )
-    .run(now - CLAIM_LEASE_SECONDS);
-  return info.changes;
+/**
+ * Completion fencing (issue #3). Returns null when the caller may
+ * complete the record, or a [status, body] pair to send instead.
+ * - Terminal (replied/acked): idempotent success — a retried
+ *   completion returns 200 { ok: true, duplicate: true } and must
+ *   NOT emit another reply or change state.
+ * - Processing, or pending after a reclaim (claim_generation > 0):
+ *   the caller must present the current claim_token; a stale or
+ *   missing token is a 409 — the record was reclaimed and belongs
+ *   to another claimant (or to nobody yet).
+ * - Pending and never claimed (generation 0): legacy direct
+ *   completion without a claim is allowed.
+ */
+function checkCompletionFence(rec, body) {
+  if (rec.status === "replied" || rec.status === "acked") {
+    return [200, { ok: true, id: rec.id, duplicate: true }];
+  }
+  const needsToken = rec.status === "processing" || (rec.claim_generation ?? 0) > 0;
+  if (needsToken) {
+    const token = body?.claim_token;
+    if (typeof token !== "string" || !token || token !== rec.claim_token) {
+      return [
+        409,
+        { ok: false, error: "stale claim: claim_token does not match the active claim" },
+      ];
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +505,30 @@ export async function createServer(options = {}) {
   // addressing filters always use the confirmed identity).
   let botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
   const queueConfig = loadQueueConfig(config);
+  // Claim lease (issue #3): a worker owns a claimed record for
+  // queueConfig.claim_lease_seconds (default 900s). The server
+  // reclaims expired leases on its own timer, so a crashed worker's
+  // record becomes eligible for wake again without any new user
+  // message — the hook stays read-only and only ever polls
+  // /pending. The timer is unref'd (it never keeps the process
+  // alive on its own) and is stopped by close().
+  const claimLeaseSeconds = queueConfig.claim_lease_seconds;
+  const leaseRecoveryTimer = setInterval(
+    () => {
+      try {
+        const reclaimed = reclaimExpiredClaims(
+          db,
+          Math.floor(Date.now() / 1000),
+          claimLeaseSeconds,
+        );
+        if (reclaimed > 0) log(`lease recovery: reclaimed ${reclaimed} expired claim(s)`);
+      } catch (err) {
+        log(`lease recovery failed: ${err.message}`);
+      }
+    },
+    queueConfig.lease_recovery_interval_secs * 1000,
+  );
+  leaseRecoveryTimer.unref();
   // Collaboration channels (issue #1): guild channels whose
   // messages are OBSERVED (archived) even when they never wake
   // this bot — peer bot proposals, human instructions addressed
@@ -977,11 +1028,17 @@ export async function createServer(options = {}) {
         : null;
       // Legacy parity: idle_only=1 claims only when no record in
       // the channel is currently processing (requires channel_id).
+      // Reclaim expired leases FIRST (issue #3): an expired
+      // processing row must not block the very call that would
+      // recover it — after reclaim, only genuinely active claims
+      // count as busy.
       const idleOnly = url.searchParams.get("idle_only") || "0";
       if ((idleOnly !== "0" && idleOnly !== "1") || (idleOnly === "1" && channelFilter === null)) {
         sendJson(res, 400, { ok: false, error: "idle_only requires a valid channel_id" });
         return;
       }
+      const now = Math.floor(Date.now() / 1000);
+      reclaimExpiredClaims(db, now, claimLeaseSeconds);
       if (idleOnly === "1") {
         const busy = db
           .prepare("SELECT 1 FROM messages WHERE channel_id = ? AND status = 'processing' LIMIT 1")
@@ -991,15 +1048,13 @@ export async function createServer(options = {}) {
           return;
         }
       }
-      const now = Math.floor(Date.now() / 1000);
-      // Reclaim expired 900s leases first, then claim pending —
-      // both targeted SQL, never a full-table load.
-      reclaimExpiredClaims(db, now);
+      // Claim pending — targeted SQL, never a full-table load.
       const claimed = claimPending(db, {
         limit: limit ?? 1000,
         channel_id: channelFilter,
         is_dm: dmFilter,
         platform: platformFilter,
+        now,
       });
       sendJson(res, 200, claimed);
       return;
@@ -1081,8 +1136,16 @@ export async function createServer(options = {}) {
           sendJson(res, 404, { ok: false, error: "message not found" });
           return;
         }
+        // Issue #3: fence the completion — a stale claimant (token
+        // from a reclaimed claim) gets 409; a retried terminal
+        // completion is an idempotent 200, not a second ack.
+        const fence = checkCompletionFence(rec, body);
+        if (fence) {
+          sendJson(res, fence[0], fence[1]);
+          return;
+        }
         const now = Math.floor(Date.now() / 1000);
-        updateRecord(db, { ...rec, status: "acked", acked_at: now, updated_at: now });
+        updateRecord(db, { ...rec, status: "acked", acked_at: now, updated_at: now, claim_token: null });
         sendJson(res, 200, { ok: true, id: rec.id });
         return;
       }
@@ -1131,6 +1194,14 @@ export async function createServer(options = {}) {
         sendJson(res, 404, { ok: false, error: "message not found" });
         return;
       }
+      // Issue #3: fence BEFORE sending — a stale claimant must not
+      // emit a reply for a record another claimant now owns, and a
+      // retried terminal completion must not send twice.
+      const fence = checkCompletionFence(rec, body);
+      if (fence) {
+        sendJson(res, fence[0], fence[1]);
+        return;
+      }
       const platform = rec.platform || "discord";
       const [code, payload] = await sendThrough(platform, rec.channel_id, body.text || "", {
         files,
@@ -1149,6 +1220,7 @@ export async function createServer(options = {}) {
         replied_at: now,
         updated_at: now,
         reply_text: body.text || "",
+        claim_token: null,
       });
       sendJson(res, 200, { ok: true, id: rec.id, ...payload });
       return;
@@ -1169,6 +1241,11 @@ export async function createServer(options = {}) {
   });
 
   function close() {
+    try {
+      clearInterval(leaseRecoveryTimer);
+    } catch {
+      /* ignore */
+    }
     for (const t of transports.values()) {
       try {
         t.disconnect();

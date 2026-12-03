@@ -271,12 +271,14 @@ check(
     terminal_retention_days: 7, terminal_cap: 1000, sends_retention_secs: 600,
     full_vacuum_deleted_threshold: 100, full_vacuum_size_mb: 10,
     hook_wake_limit: 100, archive_retention_days: 0,
+    claim_lease_seconds: 900, lease_recovery_interval_secs: 60,
   };
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const clamped = q.loadQueueConfig({
     queue: {
       terminal_cap: 2, terminal_retention_days: 0, sends_retention_secs: 70000,
       full_vacuum_size_mb: 0, hook_wake_limit: 0, archive_retention_days: -1,
+      claim_lease_seconds: 0, lease_recovery_interval_secs: 4000,
     },
   });
   const invalid = q.loadQueueConfig({
@@ -292,9 +294,13 @@ check(
       clamped.full_vacuum_size_mb === 1 &&
       clamped.hook_wake_limit === 1 &&
       clamped.archive_retention_days === 0 &&
+      clamped.claim_lease_seconds === 1 &&
+      clamped.lease_recovery_interval_secs === 3600 &&
       invalid.terminal_cap === 1000 &&
       invalid.terminal_retention_days === 7 &&
       invalid.hook_wake_limit === 100 &&
+      invalid.claim_lease_seconds === 900 &&
+      invalid.lease_recovery_interval_secs === 60 &&
       q.loadWakeConfig({}).poll_interval_secs === 5 &&
       q.loadWakeConfig({ wake: { poll_interval_secs: 1 } }).poll_interval_secs === 5 &&
       q.loadWakeConfig({ wake: { poll_interval_secs: 30 } }).poll_interval_secs === 30 &&

@@ -24,6 +24,7 @@
  * Node stdlib only (node:sqlite, node:fs, node:path).
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -40,6 +41,11 @@ export const DEFAULT_QUEUE_CONFIG = {
   full_vacuum_size_mb: 10,
   hook_wake_limit: 100,
   archive_retention_days: 0, // 0 = keep archive JSONL forever
+  // Claim lease (issue #3): a worker that claims a record owns it
+  // for this many seconds; after expiry the server reclaims it.
+  claim_lease_seconds: 900,
+  // How often the server's periodic lease recovery runs.
+  lease_recovery_interval_secs: 60,
 };
 
 export const DEFAULT_WAKE_CONFIG = { poll_interval_secs: 5 };
@@ -83,6 +89,13 @@ export function loadQueueConfig(cfg) {
     full_vacuum_size_mb: clampInt(q.full_vacuum_size_mb, 1, 1024, d.full_vacuum_size_mb),
     hook_wake_limit: clampInt(q.hook_wake_limit, 1, 1000, d.hook_wake_limit),
     archive_retention_days: clampInt(q.archive_retention_days, 0, 3650, d.archive_retention_days),
+    claim_lease_seconds: clampInt(q.claim_lease_seconds, 1, 86400, d.claim_lease_seconds),
+    lease_recovery_interval_secs: clampInt(
+      q.lease_recovery_interval_secs,
+      1,
+      3600,
+      d.lease_recovery_interval_secs,
+    ),
   };
 }
 
@@ -121,6 +134,8 @@ export const MESSAGE_COLUMNS = [
   "timestamp",
   "status",
   "claimed_at",
+  "claim_token",
+  "claim_generation",
   "replied_at",
   "acked_at",
   "reply_text",
@@ -153,6 +168,8 @@ export function ensureSchema(db) {
       timestamp TEXT,
       status TEXT NOT NULL DEFAULT 'pending',
       claimed_at INTEGER,
+      claim_token TEXT,
+      claim_generation INTEGER NOT NULL DEFAULT 0,
       replied_at INTEGER,
       acked_at INTEGER,
       reply_text TEXT,
@@ -178,6 +195,13 @@ export function ensureSchema(db) {
   const cols = db.prepare("PRAGMA table_info(messages)").all().map((r) => r.name);
   if (!cols.includes("platform")) {
     db.exec("ALTER TABLE messages ADD COLUMN platform TEXT NOT NULL DEFAULT 'discord'");
+  }
+  // Upgrade path for DBs created before issue #3 (no claim fencing).
+  if (!cols.includes("claim_token")) {
+    db.exec("ALTER TABLE messages ADD COLUMN claim_token TEXT");
+  }
+  if (!cols.includes("claim_generation")) {
+    db.exec("ALTER TABLE messages ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0");
   }
 }
 
@@ -399,6 +423,8 @@ export function recordToRow(rec) {
     $timestamp: rec.timestamp ?? null,
     $status: rec.status || "pending",
     $claimed_at: rec.claimed_at ?? null,
+    $claim_token: rec.claim_token ?? null,
+    $claim_generation: rec.claim_generation ?? 0,
     $replied_at: rec.replied_at ?? null,
     $acked_at: rec.acked_at ?? null,
     $reply_text: rec.reply_text ?? null,
@@ -437,6 +463,8 @@ export function rowToRecord(row) {
       row.timestamp ?? (row.created_at ? new Date(row.created_at * 1000).toISOString() : null),
     status: row.status,
     claimed_at: row.claimed_at ?? undefined,
+    claim_token: row.claim_token ?? null,
+    claim_generation: row.claim_generation ?? 0,
     replied_at: row.replied_at ?? undefined,
     acked_at: row.acked_at ?? undefined,
     reply_text: row.reply_text ?? undefined,
@@ -499,15 +527,20 @@ export function updateRecord(db, rec) {
 
 /**
  * Claim up to `limit` pending records (oldest first): mark them
- * 'processing' with claimed_at = now, and return them. A record
- * claimed here is owned by the caller until it is replied/acked.
+ * 'processing' with claimed_at = now, a fresh claim_token, and an
+ * incremented claim_generation, and return them. A record claimed
+ * here is owned by the caller until it is replied/acked — the
+ * claim_token is the fencing token the caller must present on
+ * completion (issue #3); a token from an earlier claim is stale
+ * once the record is reclaimed and re-claimed. `opts.now` (unix
+ * seconds) overrides the clock, for tests with fake time.
  * @param {DatabaseSync} db
- * @param {{ limit?: number, channel_id?: string, is_dm?: boolean, platform?: string }} [opts]
+ * @param {{ limit?: number, channel_id?: string, is_dm?: boolean, platform?: string, now?: number }} [opts]
  * @returns {Object[]} claimed records
  */
 export function claimPending(db, opts = {}) {
   const limit = opts.limit ?? 100;
-  const now = Math.floor(Date.now() / 1000);
+  const now = opts.now ?? Math.floor(Date.now() / 1000);
   const where = ["status = 'pending'"];
   const params = [];
   if (opts.channel_id != null) {
@@ -526,14 +559,52 @@ export function claimPending(db, opts = {}) {
     .prepare(`SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY id ASC LIMIT ?`)
     .all(...params, limit);
   const claim = db.prepare(
-    "UPDATE messages SET status = 'processing', claimed_at = ? WHERE id = ? AND status = 'pending'",
+    "UPDATE messages SET status = 'processing', claimed_at = ?, claim_token = ?, " +
+      "claim_generation = COALESCE(claim_generation, 0) + 1 " +
+      "WHERE id = ? AND status = 'pending'",
   );
   const claimed = [];
   for (const row of rows) {
-    const info = claim.run(now, row.id);
-    if (info.changes > 0) claimed.push(rowToRecord({ ...row, status: "processing", claimed_at: now }));
+    const token = randomUUID();
+    const info = claim.run(now, token, row.id);
+    if (info.changes > 0) {
+      claimed.push(
+        rowToRecord({
+          ...row,
+          status: "processing",
+          claimed_at: now,
+          claim_token: token,
+          claim_generation: (row.claim_generation ?? 0) + 1,
+        }),
+      );
+    }
   }
   return claimed;
+}
+
+/**
+ * Reclaim expired processing leases (issue #3): records whose
+ * claim is older than `leaseSeconds` (or never stamped) return to
+ * 'pending' with claimed_at and claim_token cleared, so the next
+ * poll (or the periodic recovery timer) can claim them again.
+ * claim_generation is kept — it counts how many times the record
+ * was claimed, and lets completion fencing tell a reclaimed
+ * record (generation > 0, token NULL) from a never-claimed one.
+ * Terminal records are never touched; pending/processing records
+ * are never deleted. Returns how many records were reclaimed.
+ * @param {DatabaseSync} db
+ * @param {number} now — unix seconds
+ * @param {number} [leaseSeconds] — default 900
+ * @returns {number}
+ */
+export function reclaimExpiredClaims(db, now, leaseSeconds = 900) {
+  const info = db
+    .prepare(
+      "UPDATE messages SET status = 'pending', claimed_at = NULL, claim_token = NULL " +
+        "WHERE status = 'processing' AND (claimed_at IS NULL OR claimed_at < ?)",
+    )
+    .run(now - leaseSeconds);
+  return info.changes;
 }
 
 // ---------------------------------------------------------------------------

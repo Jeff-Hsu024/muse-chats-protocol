@@ -858,9 +858,11 @@ test("server: /status has the full legacy field set", async () => {
     assert.equal(status.queue_db.wal_mode, true);
     assert.deepEqual(Object.keys(status.queue_config).sort(), [
       "archive_retention_days",
+      "claim_lease_seconds",
       "full_vacuum_deleted_threshold",
       "full_vacuum_size_mb",
       "hook_wake_limit",
+      "lease_recovery_interval_secs",
       "sends_retention_secs",
       "terminal_cap",
       "terminal_retention_days",
@@ -972,10 +974,11 @@ test("server: /pending idle_only blocks while a record is processing", async () 
     const idle = await apiGet(port, `pending?channel_id=${CHANNEL_ID}&idle_only=1`);
     assert.deepEqual(idle, []);
     // After acking, idle_only returns the remaining pending record.
+    // (Issue #3: acking a claimed record presents its claim token.)
     const res = await fetch(`http://127.0.0.1:${port}/${BRIDGE_TOKEN}/ack`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: claimed[0].id }),
+      body: JSON.stringify({ id: claimed[0].id, claim_token: claimed[0].claim_token }),
     });
     assert.equal(res.status, 200);
     const idle2 = await apiGet(port, `pending?channel_id=${CHANNEL_ID}&idle_only=1`);
