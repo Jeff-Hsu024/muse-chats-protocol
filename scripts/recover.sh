@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# recover.sh — zero-token recovery for the Twelve server.
+# recover.sh — zero-token recovery for the gateway server.
 #
 # A Muse VM can be restarted or replaced at any time. When that
 # happens the only thing lost is the running server process: the

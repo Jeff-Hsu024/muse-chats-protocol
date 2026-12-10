@@ -8,6 +8,9 @@
   "channel_id": "1354053893012848694",
   "collaboration_channels": [],
   "guild_id": "1354053893012848691",
+  "identity": {
+    "name": "Twelve"
+  },
   "owner_user_id": "OWNER_USER_ID",
   "queue": {
     "archive_retention_days": 0,

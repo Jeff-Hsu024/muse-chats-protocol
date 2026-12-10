@@ -1,5 +1,5 @@
 /**
- * Telegram transport adapter for Twelve — STUB (mapping only).
+ * Telegram transport adapter — STUB (mapping only).
  *
  * Telegram ingress (for the real implementation):
  * - grammY Bot, getUpdates long-poll: a worker thread holds the

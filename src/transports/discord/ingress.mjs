@@ -1,5 +1,5 @@
 /**
- * Discord Gateway ingress for Twelve — WebSocket client + session
+ * Discord Gateway ingress — WebSocket client + session
  * lifecycle, extracted from the legacy standalone gateway.mjs.
  *
  * This is the ingress half of the Discord transport: it holds one
@@ -37,6 +37,8 @@ import net from "node:net";
 import tls from "node:tls";
 import crypto from "node:crypto";
 import { URL } from "node:url";
+
+import { resolveIdentityName } from "../../core/identity.mjs";
 
 export const DEFAULT_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json";
 
@@ -394,6 +396,10 @@ export function createGatewayClient(options = {}) {
     typeof options.getToken === "function" ? options.getToken : () => options.token ?? null;
   const gatewayUrl = options.gatewayUrl || DEFAULT_GATEWAY_URL;
   const intents = options.intents ?? DEFAULT_INTENTS;
+  // The name this setup calls itself (config.identity.name); used
+  // for the Gateway Identify properties. Never hardcoded — a setup
+  // that copies this repo must not inherit another bot's name.
+  const identityName = resolveIdentityName(options);
   const helloTimeoutMs = options.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
   const log =
     typeof options.log === "function"
@@ -684,7 +690,7 @@ export function createGatewayClient(options = {}) {
                 d: {
                   token: state.token,
                   intents,
-                  properties: { os: process.platform, browser: "twelve", device: "twelve" },
+                  properties: { os: process.platform, browser: identityName, device: identityName },
                 },
               });
             } catch (err) {

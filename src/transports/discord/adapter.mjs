@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
+import { discordUserAgent, resolveIdentityName } from "../../core/identity.mjs";
 import {
   createGatewayClient,
   DEFAULT_GATEWAY_URL,
@@ -8,7 +9,7 @@ import {
 } from "./ingress.mjs";
 
 /**
- * Discord transport adapter for Twelve.
+ * Discord transport adapter — connects this agent to Discord.
  *
  * Implements the shared transport interface:
  *   { platform, connect(), disconnect(), send(destination, text, opts),
@@ -31,7 +32,7 @@ import {
  * All ids are STRINGS — Discord snowflakes exceed the JS safe integer,
  * so never Number() them.
  *
- * config: { token, tokenProvider, bot_id, api_base?, fetch?,
+ * config: { token, tokenProvider, bot_id, identity?, api_base?, fetch?,
  *           gateway_url?, ingress?, log? }
  *   token         Bot token WITHOUT the "Bot " prefix (added at send time).
  *   tokenProvider () => current token (or null). When given, the
@@ -40,6 +41,10 @@ import {
  *                 legacy gatewayLoop behaviour.
  *   bot_id        Bot user id string (for the mention check); filled in from
  *                 GET /users/@me on connect() when not supplied.
+ *   identity      { name } — this setup's name (config.identity.name).
+ *                 Used for the Discord User-Agent and the Gateway
+ *                 Identify properties; when absent the neutral
+ *                 fallback from src/core/identity.mjs is used.
  *   api_base      Default https://discord.com/api/v10
  *   fetch         Optional fetch implementation override (used by tests).
  *   gateway_url   Gateway WebSocket URL override (default
@@ -90,7 +95,7 @@ export function mapDiscordMessageToCanonical(msg, botId) {
   const content = msg.content ?? "";
   const referenced = msg.referenced_message ?? null;
   // Item 1+2: Discord marks bot authors (including webhook authors)
-  // with author.bot. A bot's @ of Twelve never counts as addressed,
+  // with author.bot. A bot's @ of this bot never counts as addressed,
   // so `mentioned` is only derived for human senders.
   const senderIsBot = author.bot === true;
 
@@ -201,6 +206,10 @@ export function createDiscordTransport(config = {}) {
   const tokenProvider =
     typeof config.tokenProvider === "function" ? config.tokenProvider : null;
   const apiBase = (config.api_base ?? DISCORD_API_BASE).replace(/\/$/, "");
+  // This setup's name (config.identity.name); drives the Discord
+  // User-Agent and the Gateway Identify properties. Never hardcoded.
+  const identityName = resolveIdentityName(config);
+  const userAgent = discordUserAgent(identityName);
   const fetchImpl =
     config.fetch ?? (typeof fetch === "function" ? fetch : null);
   const log =
@@ -229,6 +238,7 @@ export function createDiscordTransport(config = {}) {
       method,
       headers: {
         Authorization: `Bot ${t}`,
+        "User-Agent": userAgent,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -278,7 +288,7 @@ export function createDiscordTransport(config = {}) {
       `${apiBase}/channels/${channelId}/messages`,
       {
         method: "POST",
-        headers: { Authorization: `Bot ${currentToken()}` },
+        headers: { Authorization: `Bot ${currentToken()}`, "User-Agent": userAgent },
         body: form,
       },
     );
@@ -332,6 +342,7 @@ export function createDiscordTransport(config = {}) {
           getToken: () => currentToken(),
           gatewayUrl,
           intents: config.intents ?? DEFAULT_INTENTS,
+          identity: config.identity,
           log,
           onMessageCreate: (msg) => {
             transport.deliverCanonical(msg);

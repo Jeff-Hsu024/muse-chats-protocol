@@ -1,4 +1,4 @@
-# Twelve architecture
+# Architecture
 
 One page: what lives where, the message contract, how to add a
 platform, and what is still unfinished.
@@ -54,8 +54,8 @@ native destination when sending:
   sender_id: "607091249920475157",
   sender_name: "jokernov",
   sender_display_name: "Joker",
-  text: "hello Twelve",
-  mentioned: false,               // Twelve was mentioned / addressed
+  text: "hello <bot>",
+  mentioned: false,               // the bot was mentioned / addressed
   mentioned_user_ids: [],         // explicit @s, digit strings
   mention_everyone: false,        // @everyone / @here counts as addressed
   reply_to: null,                 // { message_id, sender_id, sender_name, text }

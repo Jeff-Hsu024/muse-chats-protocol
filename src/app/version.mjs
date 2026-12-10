@@ -1,5 +1,5 @@
 /**
- * Version / commit reporting for Twelve.
+ * Version / commit reporting.
  *
  * The live deployment copies src/ into the gateway home and runs it
  * with no .git directory, so the commit cannot come from git alone.

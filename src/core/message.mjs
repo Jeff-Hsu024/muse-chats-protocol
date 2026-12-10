@@ -1,5 +1,5 @@
 /**
- * Canonical message types for Twelve — platform-neutral.
+ * Canonical message types — platform-neutral.
  *
  * Every transport (Discord, Telegram, Line, WeChat, ...) converts its
  * native message into a canonical Message before it enters the queue,
@@ -56,7 +56,7 @@
  *   greeting short-circuit lives in isGreetingOnly (settings.mjs).
  *   Defaults to false.
  * @property {string} text
- * @property {boolean} mentioned — Twelve was mentioned / addressed
+ * @property {boolean} mentioned — the bot was mentioned / addressed
  * @property {string[]} [mentioned_user_ids] — explicit user mentions
  *   in the message (Discord `mentions` + literal `<@id>`s), as digit
  *   strings. Empty when nobody was @-ed. The harness uses this to
@@ -115,7 +115,7 @@ export function isDm(msg) {
 }
 
 /**
- * True when Twelve was mentioned / addressed in this message.
+ * True when the bot was mentioned / addressed in this message.
  * Accepts `mentioned` (canonical) and `mentioned_bot` (queue-record /
  * Discord form). When `botId` is given, a literal `<@botId>` /
  * `<@!botId>` mention in the text also counts.

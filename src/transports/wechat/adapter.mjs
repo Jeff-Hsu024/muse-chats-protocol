@@ -1,5 +1,5 @@
 /**
- * WeChat transport adapter for Twelve — STUB (mapping only).
+ * WeChat transport adapter — STUB (mapping only).
  *
  * WeChat ingress: Official Account webhook (messages from followers
  * POSTed as XML to our server) or Work WeChat (enterprise) callbacks.

@@ -1,5 +1,5 @@
 /**
- * Platform-neutral SQLite queue for Twelve.
+ * Platform-neutral SQLite queue.
  *
  * Clean re-implementation of the live Discord Gateway queue
  * (gateway.mjs, SQLite edition): same tables, same behaviour, plus a

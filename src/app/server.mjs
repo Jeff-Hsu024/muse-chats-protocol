@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Twelve HTTP API server — the transport-agnostic composition root.
+ * HTTP API server — the transport-agnostic composition root.
  *
  * Wires the platform-neutral core (queue, settings, transport
  * registry) to the platform adapters and exposes the same HTTP API
@@ -123,6 +123,10 @@ import {
   encodeWakeTargets,
 } from "../core/wake.mjs";
 import { getVersionInfo } from "./version.mjs";
+import {
+  DEFAULT_IDENTITY_NAME,
+  resolveIdentityName,
+} from "../core/identity.mjs";
 
 // Adapter imports register each platform in the core registry
 // (each adapter self-registers on load) and give us the factories.
@@ -167,8 +171,13 @@ const KNOWN_ENDPOINTS = new Set([
 // is true.
 const PLATFORMS = ["discord", "telegram", "line", "wechat", "memory"];
 
+// The name used in log lines; createServer() sets it from
+// config.identity.name, so logs identify this setup. Before any
+// server is built it is the neutral fallback.
+let logName = DEFAULT_IDENTITY_NAME;
+
 function log(message) {
-  console.log(`[twelve ${new Date().toISOString()}] ${message}`);
+  console.log(`[${logName} ${new Date().toISOString()}] ${message}`);
 }
 
 /** Home dir: TWELVE_HOME, else GATEWAY_HOME, else the cwd. */
@@ -507,6 +516,11 @@ function checkCompletionFence(rec, body) {
 export async function createServer(options = {}) {
   const home = resolveHome(options.home);
   const config = options.config || loadConfigFile(home);
+  // This setup's name (config.identity.name); drives log lines,
+  // the Discord User-Agent / Identify properties, and /status.
+  // Resolved here so an invalid identity fails fast at startup.
+  const identityName = resolveIdentityName(config);
+  logName = identityName;
   const bridgeToken = config.bridge_token || "";
   const dbPath = config.db_path
     ? path.resolve(home, config.db_path)
@@ -785,6 +799,9 @@ export async function createServer(options = {}) {
         tokenProvider: () => readBotToken(home),
         bot_id: botId,
         ...transportConfig,
+        // Top-level identity wins over any per-platform value:
+        // the name is a property of the setup, not the transport.
+        identity: config.identity,
       };
     }
     let transport;
@@ -1009,6 +1026,7 @@ export async function createServer(options = {}) {
       sendJson(res, 200, {
         version: versionInfo.version,
         commit: versionInfo.commit,
+        identity_name: identityName,
         bound: Boolean(config.guild_id && config.channel_id),
         guild_id: config.guild_id || null,
         channel_id: config.channel_id || null,
@@ -1392,11 +1410,19 @@ async function main() {
   try {
     config = loadConfigFile(home);
   } catch (err) {
-    console.error(`twelve: ${err.message}`);
+    console.error(`${logName}: ${err.message}`);
     process.exit(1);
   }
+  // Resolve the name leniently here so even early errors are tagged
+  // with this setup's name; createServer() resolves strictly and
+  // throws on an invalid identity.
+  try {
+    logName = resolveIdentityName(config);
+  } catch {
+    /* createServer() below reports the invalid identity */
+  }
   if (!config.bridge_token) {
-    console.error("twelve: config.json missing bridge_token; cannot start API");
+    console.error(`${logName}: config.json missing bridge_token; cannot start API`);
     process.exit(1);
   }
   const ctx = await createServer({ home, config });
@@ -1414,7 +1440,7 @@ const isMain =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   main().catch((err) => {
-    console.error(`twelve: ${err.message}`);
+    console.error(`${logName}: ${err.message}`);
     process.exit(1);
   });
 }

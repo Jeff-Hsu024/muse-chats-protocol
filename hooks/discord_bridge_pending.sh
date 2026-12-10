@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Twelve wake hook — pure bash program, no agent turn when empty.
+# Wake hook — pure bash program, no agent turn when empty.
 #
 # Reads the queue SQLite DB read-only and wakes Muse only when there
 # are pending messages. No HTTP, no bridge token, no claim, and never

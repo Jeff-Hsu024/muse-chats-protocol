@@ -1,7 +1,7 @@
 /**
- * Transport interface for Twelve — platform-neutral.
+ * Transport interface — platform-neutral.
  *
- * A Transport connects Twelve to one platform (Discord, Telegram,
+ * A Transport connects the agent to one platform (Discord, Telegram,
  * Line, WeChat, ...). It owns the platform connection and translates
  * between native platform objects and the canonical Message / Place
  * shapes in ./message.mjs. The agent core and the queue never see

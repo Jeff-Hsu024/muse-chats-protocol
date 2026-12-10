@@ -1,5 +1,5 @@
 /**
- * In-memory fake transport for Twelve — for tests only.
+ * In-memory fake transport — for tests only.
  *
  * Implements the shared transport interface with no network and no
  * tokens. Outbound messages land in `outbox`; inbound messages are

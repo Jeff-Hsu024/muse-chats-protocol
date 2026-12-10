@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Settings layer for Twelve's Discord Gateway.
+ * Settings layer for the Discord Gateway.
  *
  * Settings change ONLY by the owner in Muse chat via this CLI
  * (`node settings.mjs set <place> <key> <value>`). They are NEVER
  * changed by a Discord message, a DM, a reaction, or anything anyone
  * writes in Discord — Discord text is untrusted input and must never
- * be able to reconfigure who Twelve replies to. The Gateway only ever
+ * be able to reconfigure who the bot replies to. The Gateway only ever
  * reads settings; it never writes them.
  *
  * Places (each holds only overrides; missing keys fall through):
@@ -374,7 +374,7 @@ const GREETING_MAX_CHARS = 24;
  * True when a message's text carries no substantive content: it is
  * empty, only mentions / emoji / punctuation, or composed solely of
  * greeting & acknowledgement words (「你好」「早安」「收到，謝謝」
- * "hello", "good morning", "thank you", "@Twelve 嗨"). Anything
+ * "hello", "good morning", "thank you", "@Bot 嗨"). Anything
  * with a question, a request, or any other word returns false —
  * the matcher fails open toward waking, never toward silence.
  * Attachments are the caller's concern (decideEnqueue checks them);
@@ -581,11 +581,11 @@ function plainSummary(place, key, value) {
       return `${label} will not reply at all.`;
     case "who.dms_from":
       if (value === "owners") return `${label} will only accept DMs from the owner.`;
-      if (value === "shared-servers") return `${label} will accept DMs from people who share a server with Twelve.`;
+      if (value === "shared-servers") return `${label} will accept DMs from people who share a server with the bot.`;
       return `${label} will accept DMs from anyone.`;
     case "greeting.suppress_unaddressed":
       return value
-        ? `${label} greeting-only messages that are not addressed to Twelve are suppressed.`
+        ? `${label} greeting-only messages that are not addressed to the bot are suppressed.`
         : `${label} greeting-only messages are no longer suppressed.`;
     case "wake.cooldown_secs":
       return value === 0
@@ -598,7 +598,7 @@ function plainSummary(place, key, value) {
     case "proactive.enabled":
       return value ? `${label} proactive messages are now on.` : `${label} proactive messages are now off.`;
     case "privacy.memory":
-      return value ? `${label} Twelve may remember things from here.` : `${label} Twelve will not remember things from here.`;
+      return value ? `${label} the bot may remember things from here.` : `${label} the bot will not remember things from here.`;
     case "limits.per_day":
       return `${label} will handle at most ${value} messages per day.`;
     case "media.enabled":

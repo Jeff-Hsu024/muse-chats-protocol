@@ -345,6 +345,9 @@ test("ingress: Hello -> Identify -> READY -> MESSAGE_CREATE reaches the handler"
     assert.ok(identify, "client sent Identify");
     assert.equal(identify.d.token, "fake-token");
     assert.equal(identify.d.intents, 38401);
+    // No identity configured: the neutral fallback, never a hardcoded name.
+    assert.equal(identify.d.properties.browser, "muse-chats");
+    assert.equal(identify.d.properties.device, "muse-chats");
     const presence = conn.received.find((p) => p.op === 3);
     assert.ok(presence, "client sent PresenceUpdate after READY");
     assert.equal(presence.d.status, "online");

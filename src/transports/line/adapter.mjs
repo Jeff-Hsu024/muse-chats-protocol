@@ -1,5 +1,5 @@
 /**
- * LINE transport adapter for Twelve — STUB (mapping only).
+ * LINE transport adapter — STUB (mapping only).
  *
  * LINE ingress: webhook events. LINE POSTs message events to our
  * webhook endpoint; each event carries a replyToken that is
