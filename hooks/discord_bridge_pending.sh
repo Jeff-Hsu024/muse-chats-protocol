@@ -70,7 +70,11 @@ CONFIG="$GATEWAY_HOME/config.json"
 # Backoff: at most one start attempt per 60s; wake after 5 failed
 # attempts in a row. Dry runs never start anything.
 SUPERVISOR_STATE="$HOME/hooks/state/discord-gateway"
-mkdir -p "$SUPERVISOR_STATE" 2>/dev/null || true
+# A dry run writes no state at all (header promise above), so the
+# state dir is only created for live runs.
+if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+  mkdir -p "$SUPERVISOR_STATE" 2>/dev/null || true
+fi
 LAST_ATTEMPT="$SUPERVISOR_STATE/last_attempt"
 FAILURES="$SUPERVISOR_STATE/failures"
 
@@ -113,7 +117,18 @@ gateway_running() {
 
 if gateway_running; then
   # Observed alive: any earlier failed-start streak is over.
-  echo 0 > "$FAILURES" 2>/dev/null || true
+  # Live runs only — a dry run writes nothing — and only reset
+  # the streak when it is actually non-zero, so a healthy
+  # gateway does not rewrite the file on every 5s poll. (An
+  # absent file already means a zero streak, so nothing is
+  # created for it.)
+  if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+    cur="$(cat "$FAILURES" 2>/dev/null || true)"
+    case "$cur" in
+      0|"") ;;
+      *) echo 0 > "$FAILURES" 2>/dev/null || true ;;
+    esac
+  fi
 else
   if [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ]; then
     log "gateway not running (dry run, not starting it)" '{}'

@@ -61,6 +61,11 @@ const OP = {
 
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
 const CONNECT_TIMEOUT_MS = 15000;
+// Bound on waiting for Hello after the WebSocket opens: if
+// Discord accepts the connection but never sends Hello, no
+// heartbeat ever starts and the client would sit silently
+// forever, dropping every message until an external restart.
+const HELLO_TIMEOUT_MS = 15000;
 
 // ---------------------------------------------------------------------------
 // Proxy-aware WebSocket client (stdlib only)
@@ -370,6 +375,9 @@ class RawWebSocket {
  *   wss://gateway.discord.gg/?v=10&encoding=json). Tests point it
  *   at a local mock gateway (ws://).
  * @param {number} [options.intents] — gateway intents (default 38401).
+ * @param {number} [options.helloTimeoutMs] — how long to wait for
+ *   Hello after the WebSocket opens before reconnecting (default
+ *   15000). Tests pass a short value.
  * @param {(msg: string) => void} [options.log] — log sink.
  * @param {(data: Object) => void} options.onMessageCreate — raw
  *   MESSAGE_CREATE event data (`d`).
@@ -386,6 +394,7 @@ export function createGatewayClient(options = {}) {
     typeof options.getToken === "function" ? options.getToken : () => options.token ?? null;
   const gatewayUrl = options.gatewayUrl || DEFAULT_GATEWAY_URL;
   const intents = options.intents ?? DEFAULT_INTENTS;
+  const helloTimeoutMs = options.helloTimeoutMs ?? HELLO_TIMEOUT_MS;
   const log =
     typeof options.log === "function"
       ? options.log
@@ -403,6 +412,7 @@ export function createGatewayClient(options = {}) {
     resumeGatewayUrl: null,
     heartbeatTimer: null,
     firstHeartbeatTimer: null,
+    helloTimer: null,
     lastHeartbeatAck: true,
     isConnected: false,
     isConnecting: false,
@@ -443,6 +453,11 @@ export function createGatewayClient(options = {}) {
     clearTimeout(state.firstHeartbeatTimer);
     state.heartbeatTimer = null;
     state.firstHeartbeatTimer = null;
+  }
+
+  function stopHelloTimer() {
+    clearTimeout(state.helloTimer);
+    state.helloTimer = null;
   }
 
   function stopReconnectTimer() {
@@ -520,6 +535,7 @@ export function createGatewayClient(options = {}) {
   function scheduleReconnect({ reason, preferResume, closeCode, minDelayMs = 0 }) {
     if (!state.shouldReconnect) return;
     stopHeartbeat();
+    stopHelloTimer();
     stopReconnectTimer();
     closeSocket();
     state.reconnectAttempts += 1;
@@ -602,9 +618,17 @@ export function createGatewayClient(options = {}) {
   async function connectGateway(resume = false) {
     stopReconnectTimer();
     stopHeartbeat();
+    stopHelloTimer();
     if (state.isConnecting) return;
     state.isConnecting = true;
     state.lastHeartbeatAck = true;
+    // Per-connection flag: Hello can already have arrived (and
+    // been handled) before connect() returns, when the frame rode
+    // in the same TCP chunk as the 101 response — see the
+    // handshake-buffer drain in RawWebSocket.connect(). The
+    // Hello timeout below must not fire for a Hello we already
+    // hold.
+    let helloSeen = false;
     const baseUrl = resume && state.resumeGatewayUrl ? state.resumeGatewayUrl : gatewayUrl;
     const url = baseUrl.includes("?") ? baseUrl : `${baseUrl}?v=10&encoding=json`;
     const ws = new RawWebSocket(url, log);
@@ -629,6 +653,8 @@ export function createGatewayClient(options = {}) {
       if (payload.s !== null && payload.s !== undefined) state.seq = payload.s;
       switch (payload.op) {
         case OP.Hello: {
+          helloSeen = true;
+          stopHelloTimer();
           const intervalMs = Number(payload.d?.heartbeat_interval) || 45000;
           stopHeartbeat();
           state.firstHeartbeatTimer = setTimeout(() => {
@@ -696,6 +722,7 @@ export function createGatewayClient(options = {}) {
     ws.on("close", (code, reason) => {
       if (ws !== state.ws) return;
       stopHeartbeat();
+      stopHelloTimer();
       state.isConnecting = false;
       state.isConnected = false;
       log(`gateway websocket closed: code=${code}${reason ? ` reason=${String(reason).slice(0, 120)}` : ""}`);
@@ -719,6 +746,20 @@ export function createGatewayClient(options = {}) {
 
     try {
       await ws.connect();
+      // The socket is open. If Hello never arrives, the heartbeat
+      // cycle above never starts and the heartbeat-ACK timeout
+      // cannot save us either — bound the wait and reconnect
+      // through the normal path. (helloSeen covers a Hello that
+      // arrived with the 101 response and was already handled.)
+      if (!helloSeen) {
+        state.helloTimer = setTimeout(() => {
+          state.helloTimer = null;
+          if (ws !== state.ws || helloSeen) return;
+          log(`no Hello within ${helloTimeoutMs}ms; reconnecting`);
+          scheduleReconnect({ reason: "hello-timeout", preferResume: Boolean(getResumeState()) });
+        }, helloTimeoutMs);
+        state.helloTimer.unref?.();
+      }
     } catch (err) {
       if (ws !== state.ws) return;
       state.isConnecting = false;
@@ -782,6 +823,7 @@ export function createGatewayClient(options = {}) {
     wakeSleepers();
     stopReconnectTimer();
     stopHeartbeat();
+    stopHelloTimer();
     closeSocket();
     state.reconnectAttempts = 0;
     state.consecutiveResumeFailures = 0;

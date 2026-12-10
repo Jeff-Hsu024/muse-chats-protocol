@@ -27,6 +27,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { createDiscordTransport } from "../src/transports/discord/adapter.mjs";
+import { createGatewayClient } from "../src/transports/discord/ingress.mjs";
 import { createServer } from "../src/app/server.mjs";
 
 // The mock gateway lives on 127.0.0.1; make sure no egress proxy
@@ -66,8 +67,9 @@ function encodeFrame(opcode, payload) {
 
 /** Minimal mock Discord Gateway (WebSocket server). */
 class MockGateway {
-  constructor({ heartbeatInterval = 45000 } = {}) {
+  constructor({ heartbeatInterval = 45000, sendHello = true } = {}) {
     this.heartbeatInterval = heartbeatInterval;
+    this.sendHello = sendHello;
     this.connections = [];
     this.nextSeq = 1;
     this.server = http.createServer();
@@ -113,8 +115,11 @@ class MockGateway {
     socket.on("close", () => {
       conn.closed = true;
     });
-    // Say Hello as soon as the socket opens, like Discord.
-    this.sendJson(conn, { op: 10, d: { heartbeat_interval: this.heartbeatInterval }, s: null, t: null });
+    // Say Hello as soon as the socket opens, like Discord — unless
+    // the test wants a gateway that never says Hello (hello-timeout).
+    if (this.sendHello) {
+      this.sendJson(conn, { op: 10, d: { heartbeat_interval: this.heartbeatInterval }, s: null, t: null });
+    }
   }
 
   parseFrames(conn, chunk) {
@@ -417,6 +422,35 @@ test("ingress: heartbeat is sent and acked, no zombie reconnect", async () => {
     assert.equal(t.isGatewayConnected(), true);
   } finally {
     t.disconnect();
+    await gw.close();
+  }
+});
+
+test("ingress: no Hello within the timeout closes and reconnects (hello-timeout)", async () => {
+  const gw = new MockGateway({ sendHello: false });
+  await gw.listen();
+  const logs = [];
+  const client = createGatewayClient({
+    gatewayUrl: gw.url,
+    getToken: () => "fake-token",
+    helloTimeoutMs: 150,
+    log: (m) => logs.push(m),
+    onMessageCreate: () => {},
+  });
+  client.start();
+  try {
+    // The first connection must be closed by the client once the
+    // timeout fires (the mock records the client's close frame in
+    // closedCode), and a second connection must arrive through the
+    // normal reconnect path (first backoff is 2000ms).
+    await waitFor(() => gw.connections.length >= 2 && gw.connections[0].closedCode !== null, 8000);
+    assert.ok(
+      logs.some((l) => l.includes("no Hello within 150ms")),
+      `expected a hello-timeout log, got: ${logs.join(" | ")}`,
+    );
+    assert.equal(client.isConnected(), false);
+  } finally {
+    client.stop();
     await gw.close();
   }
 });
@@ -861,6 +895,7 @@ test("server: /status has the full legacy field set", async () => {
       "claim_lease_seconds",
       "full_vacuum_deleted_threshold",
       "full_vacuum_size_mb",
+      "hook_cooldown_secs",
       "hook_wake_limit",
       "lease_recovery_interval_secs",
       "sends_retention_secs",

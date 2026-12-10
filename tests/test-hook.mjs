@@ -43,6 +43,10 @@
  *       hook output and Node JSON.parse with strict string
  *       equality — channel_id / guild_id / sender_id are JSON
  *       strings, never bare numbers (issue #4).
+ *   H22 dry-run writes no supervisor state (no state dir, no
+ *       failures file), even while the gateway is running — the
+ *       old code rewrote failures on every poll and mkdir -p'd
+ *       the state dir unconditionally.
  *
  * Uses a minimal HATCH_HOOK_RUNTIME stub providing silent/wake/log
  * that print one parseable line each. Fake tokens only; the hook
@@ -54,7 +58,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawnSync, execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -155,7 +159,7 @@ function sha256(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-console.log("Hook tests (21)");
+console.log("Hook tests (22)");
 
 // H1: pending 0 -> silent.
 {
@@ -507,6 +511,33 @@ const OTHER_SENDER = "123456789012345678";
   );
 }
 
-console.log(`\ntest-hook: PASS ${pass}/21  FAIL ${fail}`);
+// H22: dry-run writes no supervisor state, even while the
+// gateway is running. (The old code rewrote the failures file on
+// every poll and mkdir -p'd the state dir unconditionally,
+// contradicting the "dry run never writes state" promise.)
+{
+  const home = makeHome("drysupervisor");
+  makeDb(home, [guildRow(1, "pending")]);
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-fakehome-"));
+  const fakeGw = path.join(fakeHome, "src", "app");
+  fs.mkdirSync(fakeGw, { recursive: true });
+  fs.writeFileSync(path.join(fakeGw, "server.mjs"), "setInterval(() => {}, 1000);\n", "utf-8");
+  const dummy = spawn("node", [path.join(fakeGw, "server.mjs")], { stdio: "ignore" });
+  try {
+    fs.writeFileSync(path.join(home, "gateway.pid"), String(dummy.pid), "utf-8");
+    const d = decision(runHook(home, { HOME: fakeHome, HATCH_HOOK_DRY_RUN: "1" }));
+    const hooksDir = path.join(fakeHome, "hooks");
+    const stateDir = path.join(hooksDir, "state", "discord-gateway");
+    check(
+      "H22 dry-run with gateway running: no supervisor state written",
+      d.kind === "wake" && !fs.existsSync(stateDir) && !fs.existsSync(hooksDir),
+      `kind=${d.kind} stateDir=${fs.existsSync(stateDir)} hooksDir=${fs.existsSync(hooksDir)}`,
+    );
+  } finally {
+    dummy.kill();
+  }
+}
+
+console.log(`\ntest-hook: PASS ${pass}/22  FAIL ${fail}`);
 if (failures.length) console.log(`failures: ${failures.join("; ")}`);
 process.exitCode = fail === 0 ? 0 : 1;

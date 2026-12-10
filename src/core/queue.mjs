@@ -40,6 +40,12 @@ export const DEFAULT_QUEUE_CONFIG = {
   full_vacuum_deleted_threshold: 100,
   full_vacuum_size_mb: 10,
   hook_wake_limit: 100,
+  // Channel-cooldown seconds for the wake hook (queue.hook_cooldown_secs):
+  // after a wake includes a guild channel, that channel is not woken
+  // again for this long while its pending rows are unchanged.
+  // Default 120, clamped 0-3600, 0 = off. The hook reads the same key
+  // from config.json directly (with its own clamp).
+  hook_cooldown_secs: 120,
   archive_retention_days: 0, // 0 = keep archive JSONL forever
   // Claim lease (issue #3): a worker that claims a record owns it
   // for this many seconds; after expiry the server reclaims it.
@@ -73,8 +79,8 @@ function isPlainObject(v) {
  * each value. Non-numeric or non-object input falls back to the
  * default for that key; finite out-of-range values are clamped.
  * Ranges: retention 0-365, cap 0-100000, sends 0-86400, vacuum
- * threshold 0-100000, size MB 1-1024, wake limit 1-1000, archive
- * 0-3650.
+ * threshold 0-100000, size MB 1-1024, wake limit 1-1000, cooldown
+ * 0-3600, archive 0-3650.
  * @param {Object} [cfg]
  * @returns {Object} effective queue config
  */
@@ -88,6 +94,7 @@ export function loadQueueConfig(cfg) {
     full_vacuum_deleted_threshold: clampInt(q.full_vacuum_deleted_threshold, 0, 100000, d.full_vacuum_deleted_threshold),
     full_vacuum_size_mb: clampInt(q.full_vacuum_size_mb, 1, 1024, d.full_vacuum_size_mb),
     hook_wake_limit: clampInt(q.hook_wake_limit, 1, 1000, d.hook_wake_limit),
+    hook_cooldown_secs: clampInt(q.hook_cooldown_secs, 0, 3600, d.hook_cooldown_secs),
     archive_retention_days: clampInt(q.archive_retention_days, 0, 3650, d.archive_retention_days),
     claim_lease_seconds: clampInt(q.claim_lease_seconds, 1, 86400, d.claim_lease_seconds),
     lease_recovery_interval_secs: clampInt(
@@ -235,14 +242,21 @@ const dbInstances = new Map();
 let dbInstance = null;
 let dbPathUsed = null;
 
-/** Resolve the DB path: explicit arg, else TWELVE_DB_PATH / GATEWAY_DB_PATH, else ./queue.db. */
+/**
+ * Resolve the DB path: explicit arg, else TWELVE_DB_PATH /
+ * GATEWAY_DB_PATH, else <gateway home>/queue.db, where the home is
+ * TWELVE_HOME / GATEWAY_HOME (same convention as server.mjs) and
+ * falls back to the working directory. The result is always
+ * absolute (path.resolve), so the same file spelled two ways —
+ * "./queue.db" vs "/abs/cwd/queue.db", or a path with ".." — maps
+ * to one cache key in openDb() instead of opening two handles.
+ */
 export function resolveDbPath(explicitPath) {
-  if (explicitPath) return explicitPath;
-  return (
-    process.env.TWELVE_DB_PATH ||
-    process.env.GATEWAY_DB_PATH ||
-    "./queue.db"
-  );
+  if (explicitPath) return path.resolve(explicitPath);
+  const envPath = process.env.TWELVE_DB_PATH || process.env.GATEWAY_DB_PATH;
+  if (envPath) return path.resolve(envPath);
+  const home = process.env.TWELVE_HOME || process.env.GATEWAY_HOME || process.cwd();
+  return path.resolve(home, "queue.db");
 }
 
 function migrationStamp(date = new Date()) {
@@ -311,7 +325,9 @@ export function migrateStateJson(db, dbPath) {
  * First open of a fresh DB migrates a neighbouring state.json unless
  * opts.migrate === false.
  * @param {string} [dbPath] — explicit path, else env TWELVE_DB_PATH /
- *   GATEWAY_DB_PATH, else './queue.db'
+ *   GATEWAY_DB_PATH, else <gateway home>/queue.db (see resolveDbPath).
+ *   Any spelling is resolved to an absolute path first, so the same
+ *   file always returns the same cached handle.
  * @param {{ migrate?: boolean }} [opts]
  * @returns {DatabaseSync}
  */

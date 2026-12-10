@@ -17,6 +17,13 @@
  * process (REST + ingress + HTTP API). This file is kept only as a
  * reference for the extraction — do not run it, and do not edit the
  * code below.
+ *
+ * FROZEN (2026-12-10): this file's decideEnqueue is an older copy
+ * of the enqueue gate — it lacks the greeting short-circuit and
+ * the addressing filters that the live gate has. The live gate is
+ * src/core/settings.mjs decideEnqueue (tested in
+ * tests/test-transport.mjs); this copy is kept only for the legacy
+ * main() path inside this file and is no longer exported.
  */
 /**
  * Discord Gateway client for Twelve — long-lived, push-based, OpenClaw-style.
@@ -2573,7 +2580,6 @@ export {
   queueCounts,
   loadSettings,
   resolveSettings,
-  decideEnqueue,
   enqueueMessage,
   compactQueue,
   queueDbInfo,

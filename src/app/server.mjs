@@ -531,9 +531,10 @@ export async function createServer(options = {}) {
   // queueConfig.claim_lease_seconds (default 900s). The server
   // reclaims expired leases on its own timer, so a crashed worker's
   // record becomes eligible for wake again without any new user
-  // message — the hook stays read-only and only ever polls
-  // /pending. The timer is unref'd (it never keeps the process
-  // alive on its own) and is stopped by close().
+  // message — the hook stays read-only: it reads queue.db directly
+  // with a read-only SQLite query and never calls the HTTP API.
+  // The timer is unref'd (it never keeps the process alive on its
+  // own) and is stopped by close().
   const claimLeaseSeconds = queueConfig.claim_lease_seconds;
   const leaseRecoveryTimer = setInterval(
     () => {
@@ -840,12 +841,27 @@ export async function createServer(options = {}) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let rejected = false;
       req.on("data", (chunk) => {
+        if (rejected) return;
         total += chunk.length;
-        if (total > MAX_BODY_BYTES) reject(new Error("body too large"));
+        if (total > MAX_BODY_BYTES) {
+          // Stop accumulating and tear the stream down: rejecting
+          // alone would keep buffering the body into memory until
+          // "end" (and reject again on every further chunk).
+          rejected = true;
+          try {
+            req.destroy();
+          } catch {
+            /* already gone */
+          }
+          reject(new Error("body too large"));
+          return;
+        }
         chunks.push(chunk);
       });
       req.on("end", () => {
+        if (rejected) return;
         const raw = Buffer.concat(chunks).toString("utf-8");
         if (!raw) return resolve({});
         try {

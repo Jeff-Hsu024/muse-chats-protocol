@@ -270,19 +270,20 @@ check(
   const dflt = {
     terminal_retention_days: 7, terminal_cap: 1000, sends_retention_secs: 600,
     full_vacuum_deleted_threshold: 100, full_vacuum_size_mb: 10,
-    hook_wake_limit: 100, archive_retention_days: 0,
+    hook_wake_limit: 100, hook_cooldown_secs: 120, archive_retention_days: 0,
     claim_lease_seconds: 900, lease_recovery_interval_secs: 60,
   };
   const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const clamped = q.loadQueueConfig({
     queue: {
       terminal_cap: 2, terminal_retention_days: 0, sends_retention_secs: 70000,
-      full_vacuum_size_mb: 0, hook_wake_limit: 0, archive_retention_days: -1,
+      full_vacuum_size_mb: 0, hook_wake_limit: 0, hook_cooldown_secs: 4000,
+      archive_retention_days: -1,
       claim_lease_seconds: 0, lease_recovery_interval_secs: 4000,
     },
   });
   const invalid = q.loadQueueConfig({
-    queue: { terminal_cap: "abc", terminal_retention_days: "x", hook_wake_limit: null },
+    queue: { terminal_cap: "abc", terminal_retention_days: "x", hook_wake_limit: null, hook_cooldown_secs: "x" },
   });
   check(
     "16 loadQueueConfig defaults/clamp/fallback + loadWakeConfig floor",
@@ -293,12 +294,14 @@ check(
       clamped.sends_retention_secs === 70000 &&
       clamped.full_vacuum_size_mb === 1 &&
       clamped.hook_wake_limit === 1 &&
+      clamped.hook_cooldown_secs === 3600 &&
       clamped.archive_retention_days === 0 &&
       clamped.claim_lease_seconds === 1 &&
       clamped.lease_recovery_interval_secs === 3600 &&
       invalid.terminal_cap === 1000 &&
       invalid.terminal_retention_days === 7 &&
       invalid.hook_wake_limit === 100 &&
+      invalid.hook_cooldown_secs === 120 &&
       invalid.claim_lease_seconds === 900 &&
       invalid.lease_recovery_interval_secs === 60 &&
       q.loadWakeConfig({}).poll_interval_secs === 5 &&
@@ -463,5 +466,41 @@ let inserted = null;
   q.closeDb(reopened);
 }
 
-console.log(`\ntest-sqlite: ${pass}/24 PASS, ${fail} FAIL (home=${home})`);
+// 25. openDb normalizes the path: two spellings of the same file
+// (a ".." segment, a relative path) return ONE handle, never two.
+// And resolveDbPath() is absolute and home-based: with
+// GATEWAY_HOME set the default is <gateway-home>/queue.db, not
+// a CWD-relative "./queue.db".
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-queue-norm-"));
+  const sub = path.join(dir, "sub");
+  fs.mkdirSync(sub, { recursive: true });
+  const a = q.openDb(path.join(dir, "queue.db"), { migrate: false });
+  const b = q.openDb(path.join(sub, "..", "queue.db"), { migrate: false });
+  const sameHandle = a === b;
+  q.closeDb(a);
+
+  const saved = {};
+  for (const k of ["TWELVE_DB_PATH", "GATEWAY_DB_PATH", "TWELVE_HOME", "GATEWAY_HOME"]) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  const defaultNoEnv = q.resolveDbPath();
+  const defaultIsCwd = defaultNoEnv === path.resolve(process.cwd(), "queue.db");
+  process.env.GATEWAY_HOME = dir;
+  const defaultWithHome = q.resolveDbPath();
+  const defaultIsHome = defaultWithHome === path.join(dir, "queue.db");
+  for (const k of ["TWELVE_DB_PATH", "GATEWAY_DB_PATH", "TWELVE_HOME", "GATEWAY_HOME"]) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  check(
+    "25 openDb normalizes path spellings; resolveDbPath default is absolute + home-based",
+    sameHandle && path.isAbsolute(defaultNoEnv) && defaultIsCwd && defaultIsHome,
+    JSON.stringify({ sameHandle, defaultNoEnv, defaultWithHome }),
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+console.log(`\ntest-sqlite: ${pass}/25 PASS, ${fail} FAIL (home=${home})`);
 process.exit(fail ? 1 : 0);

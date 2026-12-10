@@ -26,7 +26,6 @@ import {
   createTelegramTransport,
   mapTelegramMessageToCanonical,
 } from "../src/transports/telegram/adapter.mjs";
-import { decideEnqueue } from "../src/transports/discord/gateway.mjs";
 import {
   decideEnqueue as decideEnqueueCore,
   isGreetingOnly,
@@ -234,108 +233,62 @@ test("discord: attachment mapping", () => {
   ]);
 });
 
-// ------------------------------------------- Discord decideEnqueue: bot senders
+// ------------------------------------------- decideEnqueueCore: when-addressed mode
+// (The when-addressed coverage that the old legacy decideEnqueue
+// tests provided, rewritten against the live gate in
+// src/core/settings.mjs. The legacy copy in
+// src/transports/discord/gateway.mjs is frozen and unexported.)
 
-test("decideEnqueue: bot sender never enqueues, even when it @s Twelve (item 1)", () => {
-  const botRaw = {
-    author: { id: "1577952098929348719", username: "Ruler", bot: true },
-    content: `hey <@${BOT_ID}> seen?`,
-    guild_id: "1354053893012848691",
-    channel_id: "1354053893012848694",
-  };
-  assert.deepEqual(decideEnqueue(botRaw, { bot_id: BOT_ID }), {
-    enqueue: false,
-    reason: "bot-sender",
-  });
-  // Record-shaped input carrying the canonical flag.
-  assert.deepEqual(
-    decideEnqueue(
-      {
-        sender_id: "1577952098929348719",
-        sender_is_bot: true,
-        is_dm: false,
-        mentioned_bot: true,
-        guild_id: "1354053893012848691",
-        channel_id: "1354053893012848694",
-      },
-      { bot_id: BOT_ID },
-    ),
-    { enqueue: false, reason: "bot-sender" },
-  );
-  // A human message still enqueues under the default (conversational) settings.
-  const humanRaw = {
-    author: { id: "607091249920475157", username: "jokernov" },
-    content: "hello",
-    guild_id: "1354053893012848691",
-    channel_id: "1354053893012848694",
-  };
-  assert.deepEqual(decideEnqueue(humanRaw, { bot_id: BOT_ID }), {
-    enqueue: true,
-    reason: "ok",
-  });
-});
-
-test("decideEnqueue: bot sender rejected in when-addressed mode too (item 2)", () => {
+test("decideEnqueueCore: when-addressed mode — bot rejected, human @ enqueues, unaddressed human dropped", () => {
   const whenAddressed = {
     who: { replies: "when-addressed", dms_from: "shared-servers" },
   };
-  const botRaw = {
-    author: { id: "1577952098929348719", username: "Ruler", bot: true },
-    content: `hey <@${BOT_ID}> seen?`,
-    guild_id: "1354053893012848691",
-    channel_id: "1354053893012848694",
-  };
-  assert.deepEqual(
-    decideEnqueue(botRaw, { settings: whenAddressed, bot_id: BOT_ID }),
-    { enqueue: false, reason: "bot-sender" },
-  );
-  // A human @ still enqueues in when-addressed mode.
-  const humanRaw = {
-    author: { id: "607091249920475157", username: "jokernov" },
-    content: `hey <@${BOT_ID}> seen?`,
-    guild_id: "1354053893012848691",
-    channel_id: "1354053893012848694",
-  };
-  assert.deepEqual(
-    decideEnqueue(humanRaw, { settings: whenAddressed, bot_id: BOT_ID }),
-    { enqueue: true, reason: "ok" },
-  );
-  // A human not addressing the bot does not enqueue in when-addressed mode.
-  assert.deepEqual(
-    decideEnqueue(
-      { ...humanRaw, content: "just chatting" },
-      { settings: whenAddressed, bot_id: BOT_ID },
-    ),
-    { enqueue: false, reason: "not-addressed" },
-  );
-});
-
-test("decideEnqueue (convention 2): bot record never enqueues", () => {
-  const resolved = {
-    who: { replies: "conversational", dms_from: "shared-servers" },
-  };
+  const OWNER = "607091249920475157";
+  const OTHER_BOT = "1577952098929348719"; // Ruler
+  // A bot sender never enqueues, even when it @s this bot.
   assert.equal(
-    decideEnqueue(
+    decideEnqueueCore(
       {
-        sender_id: "1577952098929348719",
+        sender_id: OTHER_BOT,
         sender_is_bot: true,
         is_dm: false,
         mentioned_bot: true,
+        text: `hey <@${BOT_ID}> seen?`,
       },
-      resolved,
-      "607091249920475157",
+      whenAddressed,
+      OWNER,
       false,
+      BOT_ID,
     ),
     false,
   );
+  // A human @ this bot with substantive content enqueues.
   assert.equal(
-    decideEnqueue(
-      { sender_id: "607091249920475157", is_dm: false, mentioned_bot: false },
-      resolved,
-      "607091249920475157",
+    decideEnqueueCore(
+      {
+        sender_id: OWNER,
+        is_dm: false,
+        mentioned_bot: true,
+        mentioned_user_ids: [BOT_ID],
+        text: `hey <@${BOT_ID}> seen?`,
+      },
+      whenAddressed,
+      OWNER,
       false,
+      BOT_ID,
     ),
     true,
+  );
+  // A human not addressing the bot does not enqueue.
+  assert.equal(
+    decideEnqueueCore(
+      { sender_id: OWNER, is_dm: false, mentioned_bot: false, text: "just chatting" },
+      whenAddressed,
+      OWNER,
+      false,
+      BOT_ID,
+    ),
+    false,
   );
 });
 

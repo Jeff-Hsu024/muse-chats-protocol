@@ -83,8 +83,9 @@ claim:
   (`queue.lease_recovery_interval_secs`, default 60s), so a
   crashed worker's record becomes eligible for wake again even
   when no new user message arrives and nobody polls. The hook
-  stays read-only: it only ever polls `/pending` and wakes on
-  what the server returns.
+  stays read-only: it never calls the HTTP API — it reads
+  `queue.db` directly with a read-only SQLite query (`mode=ro`,
+  SELECT-only) and wakes on the pending rows it finds there.
 - `GET /pending?channel_id=<id>&idle_only=1` claims only when no
   row in that channel is currently `processing` — the "one
   conversation at a time per channel" mode. `idle_only=1` without
