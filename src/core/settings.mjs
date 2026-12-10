@@ -40,7 +40,7 @@
  *
  * The settings file lives next to this module (settings.json in the
  * same directory as settings.mjs — the Gateway home when imported by
- * gateway.mjs), unless TWELVE_SETTINGS_PATH / SETTINGS_PATH points
+ * server.mjs), unless TWELVE_SETTINGS_PATH / SETTINGS_PATH points
  * elsewhere. loadSettings() reads the file fresh on every call (no
  * caching), so the Gateway sees edits without a restart. A missing or
  * invalid file fails safe to the built-in defaults with loaded:false.
@@ -57,10 +57,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { safeIdEqual } from "./message.mjs";
-
-export const GUILD_ID = "1354053893012848691";
-export const CHANNEL_ID = "1354053893012848694"; // #一般 in jokernov discord
-export const OWNER_USER_ID = "607091249920475157";
 
 export const DEFAULT_PLACE = {
   who: { replies: "conversational", dms_from: "shared-servers" },
@@ -195,13 +191,6 @@ export function validateSetting(key, raw) {
       return { ok: false, error: `${key} must be a string (got ${JSON.stringify(raw)})` };
     }
     return { ok: true, value: raw.slice(0, rule.max) };
-  }
-  if (rule.kind === "snowflake") {
-    // A single Discord snowflake id, or "" for unset. Never Number().
-    if (typeof raw !== "string" || (raw !== "" && !/^\d+$/.test(raw))) {
-      return { ok: false, error: `${key} must be a digit-string snowflake id or "" (got ${JSON.stringify(raw)})` };
-    }
-    return { ok: true, value: raw };
   }
   return { ok: false, error: `unknown rule for ${key}` };
 }
@@ -566,8 +555,7 @@ function placeLabel(place) {
   if (place.startsWith("server:")) return `Server ${place.slice("server:".length)}`;
   if (place.startsWith("channel:")) {
     const [, guildId, channelId] = place.split(":");
-    const name = channelId === CHANNEL_ID ? " #一般" : "";
-    return `Channel${name} ${guildId}:${channelId}`;
+    return `Channel ${guildId}:${channelId}`;
   }
   return place;
 }

@@ -50,11 +50,38 @@
 #
 # Hook protocol: source "$HATCH_HOOK_RUNTIME", then exactly one
 # terminal silent/wake call per run (log calls are not terminal).
+# When the script is run by hand (no hook runtime), plain-printing
+# stubs let it be tested outside the runtime: silent/wake/log just
+# print one line each instead of waking anyone.
 set -euo pipefail
-# shellcheck source=/dev/null
-source "$HATCH_HOOK_RUNTIME"
+if [ -n "${HATCH_HOOK_RUNTIME:-}" ]; then
+  # shellcheck source=/dev/null
+  source "$HATCH_HOOK_RUNTIME"
+else
+  silent() { printf 'HOOK_SILENT|%s|%s\n' "$1" "$2"; }
+  wake() { printf 'HOOK_WAKE|%s|%s\n' "$1" "$2"; }
+  log() { printf 'HOOK_LOG|%s|%s\n' "$1" "$2" >&2; }
+fi
 
-GATEWAY_HOME="${GATEWAY_HOME:-${BRIDGE_HOME:-$HOME/workspace/goals/twelve-discord-bot-in-jokernov-discord/gateway}}"
+# Gateway home: GATEWAY_HOME / BRIDGE_HOME first, else a one-line
+# file next to this script (discord_bridge_pending.home) holding
+# the gateway-home path — written once at setup. There is no
+# portable built-in default: the home is per-setup (the directory
+# holding queue.db + config.json). When neither is set, the hook
+# says so clearly and stays silent instead of guessing a path
+# that belongs to someone else's setup.
+GATEWAY_HOME="${GATEWAY_HOME:-${BRIDGE_HOME:-}}"
+if [ -z "$GATEWAY_HOME" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -r "$SCRIPT_DIR/discord_bridge_pending.home" ]; then
+    GATEWAY_HOME="$(head -n 1 "$SCRIPT_DIR/discord_bridge_pending.home" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' || true)"
+  fi
+fi
+if [ -z "$GATEWAY_HOME" ]; then
+  log "GATEWAY_HOME is not set and no discord_bridge_pending.home file sits next to this script; set GATEWAY_HOME to the directory holding queue.db + config.json" '{}'
+  silent "discord gateway home not configured" '{}'
+  exit 0
+fi
 DB="$GATEWAY_HOME/queue.db"
 CONFIG="$GATEWAY_HOME/config.json"
 
@@ -90,10 +117,14 @@ gateway_running() {
   # fall back to a process scan on the exact path and adopt the PID
   # instead of starting a duplicate. The pattern is built from the
   # expanded path at runtime, so it cannot match this script.
+  # A dry run never adopts: writing the pidfile is state, and a
+  # dry run writes nothing.
   local found=""
   found="$(pgrep -f "node $GATEWAY_HOME/src/app/server.mjs" 2>/dev/null | head -n 1 || true)"
   if [ -n "$found" ] && [ -d "/proc/$found" ]; then
-    echo "$found" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+    if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+      echo "$found" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+    fi
     return 0
   fi
   # Also accept a server started with a relative path (node
@@ -107,7 +138,9 @@ gateway_running() {
     cmdline="$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)"
     case "$cmdline" in
       *node*server.mjs*)
-        echo "$p" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+        if [ "${HATCH_HOOK_DRY_RUN:-0}" != "1" ]; then
+          echo "$p" > "$GATEWAY_HOME/gateway.pid" 2>/dev/null || true
+        fi
         return 0
         ;;
     esac

@@ -822,9 +822,66 @@ test("discord: typing posts to the channel typing endpoint", async () => {
   assert.equal(call.url, "https://discord.com/api/v10/channels/1354053893012848694/typing");
   assert.equal(call.init.method, "POST");
   assert.equal(call.init.headers.Authorization, "Bot fake-token");
+  assert.match(call.init.headers["User-Agent"], /^DiscordBot \(.+ gateway, 1\.0\)$/);
   await assert.rejects(() => t.typing(""), /channel_id missing/);
   const noToken = createDiscordTransport({ bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
   await assert.rejects(() => noToken.typing("123"), /token missing/);
+});
+
+test("discord: 429 rate limit retries once after Retry-After", async () => {
+  let messagesCalls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith("/users/@me")) {
+      return { ok: true, status: 200, json: async () => ({ id: BOT_ID, username: "Twelve", bot: true }), text: async () => "" };
+    }
+    if (url.endsWith("/gateway/bot")) {
+      return { ok: true, status: 200, json: async () => ({ url: "wss://gateway.example" }), text: async () => "" };
+    }
+    messagesCalls += 1;
+    if (messagesCalls === 1) {
+      return {
+        ok: false, status: 429,
+        headers: { get: (name) => (name.toLowerCase() === "retry-after" ? "0" : null) },
+        json: async () => ({}), text: async () => "slow down",
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ id: "after-429" }), text: async () => "" };
+  };
+  const t = createDiscordTransport({ token: "fake-token", bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
+  await t.connect();
+  const ids = await t.sendAll({ channel_id: "42" }, "hello");
+  assert.deepEqual(ids, ["after-429"]);
+  assert.equal(messagesCalls, 2, "one 429 + one retry");
+  t.disconnect();
+});
+
+test("discord: sendAll attaches sentIds when a later chunk fails", async () => {
+  let seq = 0;
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith("/users/@me")) {
+      return { ok: true, status: 200, json: async () => ({ id: BOT_ID, username: "Twelve", bot: true }), text: async () => "" };
+    }
+    if (url.endsWith("/gateway/bot")) {
+      return { ok: true, status: 200, json: async () => ({ url: "wss://gateway.example" }), text: async () => "" };
+    }
+    seq += 1;
+    if (seq === 2) {
+      return { ok: false, status: 500, json: async () => ({}), text: async () => "boom" };
+    }
+    return { ok: true, status: 200, json: async () => ({ id: `chunk-id-${seq}` }), text: async () => "" };
+  };
+  const t = createDiscordTransport({ token: "fake-token", bot_id: BOT_ID, fetch: fetchImpl, ingress: false });
+  await t.connect();
+  const long = "a".repeat(4000); // 3 chunks; chunk 2 fails
+  let caught = null;
+  try {
+    await t.sendAll({ channel_id: "42" }, long);
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, "sendAll rejects when a chunk fails");
+  assert.deepEqual(caught.sentIds, ["chunk-id-1"], "ids that already landed ride on the error");
+  t.disconnect();
 });
 
 test("memory: sendAll / replyAll / typing parity", async () => {

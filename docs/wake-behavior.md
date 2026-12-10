@@ -12,9 +12,10 @@ MESSAGE_CREATE → enqueue gate → queue (pending) → wake hook → worker
 ## The poll
 
 - The wake hook (`hooks/discord_bridge_pending.sh`) polls the
-  queue DB **every 5 seconds** (the hooks runtime minimum; the
-  `wake.poll_interval_secs` config value documents the intent and
-  is clamped to 5–3600 by `loadWakeConfig`).
+  queue DB **every 5 seconds** (the hooks runtime minimum).
+  The interval is set when the hook is registered with the
+  runtime — it is not a config value, and nothing in the
+  server or the hook reads a poll interval from config.json.
 - The hook is **read-only on the queue**: one `SELECT … FROM
   messages WHERE status='pending' ORDER BY id LIMIT n` over a
   `mode=ro` connection. It never claims, never writes the DB, and

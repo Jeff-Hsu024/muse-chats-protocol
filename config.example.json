@@ -3,11 +3,11 @@
   "authorized_ids": [
     "OWNER_USER_ID"
   ],
-  "bot_id": "1577877116727590912",
+  "bot_id": "YOUR_BOT_ID",
   "bridge_token": "__BRIDGE_TOKEN__",
-  "channel_id": "1354053893012848694",
+  "channel_id": "YOUR_CHANNEL_ID",
   "collaboration_channels": [],
-  "guild_id": "1354053893012848691",
+  "guild_id": "YOUR_GUILD_ID",
   "identity": {
     "name": "Twelve"
   },
@@ -37,8 +37,5 @@
     "wechat": {
       "enabled": false
     }
-  },
-  "wake": {
-    "poll_interval_secs": 5
   }
 }

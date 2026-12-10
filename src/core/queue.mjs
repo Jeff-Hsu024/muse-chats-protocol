@@ -54,8 +54,6 @@ export const DEFAULT_QUEUE_CONFIG = {
   lease_recovery_interval_secs: 60,
 };
 
-export const DEFAULT_WAKE_CONFIG = { poll_interval_secs: 5 };
-
 function clampInt(value, min, max, fallback) {
   // Only real numbers and numeric strings coerce; null/boolean/
   // arrays/objects and non-numeric strings fall back to the default.
@@ -103,21 +101,6 @@ export function loadQueueConfig(cfg) {
       3600,
       d.lease_recovery_interval_secs,
     ),
-  };
-}
-
-/**
- * Read the `wake` section of a config object. The hooks runtime
- * enforces a 5s minimum poll interval; anything lower is clamped
- * to 5, max 3600.
- * @param {Object} [cfg]
- * @returns {{ poll_interval_secs: number }}
- */
-export function loadWakeConfig(cfg) {
-  const d = DEFAULT_WAKE_CONFIG;
-  const w = isPlainObject(cfg) && isPlainObject(cfg.wake) ? cfg.wake : {};
-  return {
-    poll_interval_secs: clampInt(w.poll_interval_secs, 5, 3600, d.poll_interval_secs),
   };
 }
 

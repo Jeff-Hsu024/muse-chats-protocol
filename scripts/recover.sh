@@ -8,7 +8,7 @@
 # whether the server is running and, if it is not, starts it and
 # verifies its HTTP API answers.
 #
-# Pure bash + node + python3, no agent turn, no token use: it never
+# Pure bash + node, no agent turn, no token use: it never
 # prints, logs, or sends any credential. Safe to run at any time —
 # a running server is left untouched, and starting an already
 # running one is impossible (pidfile + /proc/cmdline check).
@@ -23,13 +23,20 @@
 # gateway.mjs is no longer started; see README.md.
 #
 # Usage: ./scripts/recover.sh [gateway-home]
-#   gateway-home defaults to $GATEWAY_HOME / $BRIDGE_HOME, else the
-#   standard live path. Exit 0: server running and API answering.
-#   Exit 1: could not start it or the API does not answer (see the
-#   server log). Exit 2: setup problem (missing files).
+#   gateway-home defaults to $GATEWAY_HOME / $BRIDGE_HOME. When
+#   neither is set and no argument is given, the script refuses to
+#   guess and exits 2 — the gateway home is per-setup and there is
+#   no portable default. The wake hook always passes it explicitly.
+#   Exit 0: server running and API answering. Exit 1: could not
+#   start it or the API does not answer (see the server log).
+#   Exit 2: setup problem (missing files).
 set -u
 
-HOME_DIR="${1:-${GATEWAY_HOME:-${BRIDGE_HOME:-$HOME/workspace/goals/twelve-discord-bot-in-jokernov-discord/gateway}}}"
+HOME_DIR="${1:-${GATEWAY_HOME:-${BRIDGE_HOME:-}}}"
+if [ -z "$HOME_DIR" ]; then
+  echo "error: gateway home not given: pass it as the first argument or set GATEWAY_HOME to the directory holding config.json" >&2
+  exit 2
+fi
 SERVER_JS="$HOME_DIR/src/app/server.mjs"
 PID_FILE="$HOME_DIR/gateway.pid"
 LOG_FILE="$HOME_DIR/gateway.log"
@@ -79,23 +86,23 @@ api_status() {
   # Prints "connected=<true|false> token=<true|false>" from /status,
   # or nothing when the API does not answer. The bridge token is
   # read from config.json and used only inside this process.
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$CONFIG_FILE" << 'PYEOF' 2>/dev/null || true
-import json, sys, urllib.request
-try:
-    cfg = json.load(open(sys.argv[1]))
-    tok = cfg.get("bridge_token", "")
-    port = cfg.get("api_port", 29302)
-    with urllib.request.urlopen(
-        f"http://127.0.0.1:{port}/{tok}/status", timeout=5
-    ) as r:
-        d = json.loads(r.read())
-        print("connected=%s token=%s" % (
-            d.get("gateway_connected"), d.get("token_present")))
-except Exception:
-    pass
-PYEOF
-  fi
+  # Node only (the server itself runs on node, so it is always
+  # present by the time this runs); no python3 dependency.
+  node - "$CONFIG_FILE" << 'NODEEOF' 2>/dev/null || true
+const fs = require("fs");
+try {
+  // With `node -`, argv is [node, "-", <config path>]: the path is argv[2].
+  const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf-8"));
+  const port = cfg.api_port || 29302;
+  const tok = cfg.bridge_token || "";
+  fetch(`http://127.0.0.1:${port}/${tok}/status`, { signal: AbortSignal.timeout(5000) })
+    .then((r) => r.json())
+    .then((d) => console.log(`connected=${d.gateway_connected} token=${d.token_present}`))
+    .catch(() => {});
+} catch {
+  /* missing/unparseable config: nothing to report */
+}
+NODEEOF
 }
 
 if gateway_running; then

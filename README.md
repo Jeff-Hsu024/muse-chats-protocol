@@ -99,45 +99,170 @@ Discord ingress is event-driven (Gateway WebSocket push), not
 polling. The only polling is the wake hook, which is a pure
 program reading SQLite — it consumes no token.
 
-### Starting the bot
+### Setting up a fresh Gateway (for Muse)
 
-```sh
-cp config.example.json config.json   # then fill in real values
-npm test                             # full suite, must be green
-npm start                            # HTTP API on config.api_port (29302)
+Prerequisites: **Node 24+** (`node --version`; the queue uses
+`node:sqlite`, stable from Node 24) and the `sqlite3` CLI
+(the wake hook reads the queue with it). No npm dependencies
+to install — Node stdlib only.
+
+**1. Create the Discord application.** In the [Discord
+Developer Portal](https://discord.com/developers/applications),
+create an application, open the **Bot** page, and:
+- **Reset Token** and save the token as a one-line text file
+  (the user uploads that file; never paste the token in chat).
+- Turn **Message Content Intent** ON (Privileged Gateway
+  Intents). Without it the bot receives message events with
+  empty text and can never reply — the Gateway requests
+  Message Content as part of its intents
+  (`src/transports/discord/ingress.mjs`).
+- Copy the **Application ID** — that is the `bot_id`.
+- Add the bot to the server with the install link
+  `https://discord.com/oauth2/authorize?client_id=<bot_id>`
+  (scopes `bot` + `applications.commands`; permissions View
+  Channels, Send Messages, Read Message History, Embed Links).
+
+**2. Create the gateway home.** This is the directory that
+holds one running setup's state — it is per-setup and lives
+outside the repo (the repo itself stays clean of runtime
+state):
+
+```text
+<gateway-home>/
+  config.json        # from config.example.json, values filled in
+  settings.json      # per-place reply settings (optional; defaults built in)
+  bot_token.txt      # mode 600, installed with scripts/install-token.sh
+  queue.db           # created on first start
+  src/               # copy of the repo's src/ + package.json
+  recover.sh         # copy of scripts/recover.sh
+  commit.txt         # full commit hash of the deployed code (see Updating)
+  gateway.pid / gateway.log
+  archive/           # per-channel JSONL observation archive
+  attachments/       # downloaded message attachments
 ```
 
-The Discord bot token comes from the token file the user
-uploaded. Install it with the script that ships with the
-Gateway (it checks the file is one line, starts with the
-base64 of the bot id, installs it as `bot_token.txt` mode
-600, and deletes the uploaded source file):
+Copy `src/` and `package.json` from the repo into it (or run
+from the repo root with the repo as the home for a quick
+test — the server takes its home from `TWELVE_HOME` /
+`GATEWAY_HOME`, else the current directory).
+
+**3. Write config.json.** Copy `config.example.json` and fill
+in every `YOUR_*` value — a leftover placeholder fails fast
+at startup with a message naming the key:
+
+| Key | Where it comes from |
+| --- | --- |
+| `bot_id` | Developer Portal Application ID |
+| `guild_id` | Discord server id (Developer Mode → right-click the server → Copy Server ID) |
+| `channel_id` | The main channel id (right-click the channel → Copy Channel ID) |
+| `owner_user_id` | Your Discord user id (right-click your name → Copy User ID) |
+| `authorized_ids` | Usually `[owner_user_id]` |
+| `bridge_token` | Generate one: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` — never leave the `__BRIDGE_TOKEN__` placeholder; the server refuses to start with it |
+| `identity.name` | This setup's name (any name; the example "Twelve" is only an example) |
+| `api_port` | 29302 by default |
+
+**4. Install the token and verify it.**
 
 ```sh
 ./scripts/install-token.sh <path-to-uploaded-token-file> <gateway-home>
 ```
 
-Then verify it before starting anything else — a direct
-`GET /users/@me` with `Authorization: Bot <token>` must
-return 200 with the bot's username and id. If no token is
-found, the server logs a warning and continues without
-Discord — it never exits for that. `settings.json` next to
-`config.json` holds the per-place reply settings (see
-`src/core/settings.mjs`). The token value is never printed,
-logged, or committed; the `Bot ` prefix is stripped on read
-and added back only in the `Authorization` header.
+The script checks the file is one line, verifies the token
+matches the `bot_id` in `<gateway-home>/config.json` (the
+token's first segment is the base64 of the bot id), installs
+it as `bot_token.txt` mode 600, and deletes the uploaded
+source file. Then verify it before starting anything else —
+a direct `GET /users/@me` with `Authorization: Bot <token>`
+must return 200 with the bot's username and id.
 
-Install the wake hook (the script itself needs `sqlite3` and a
-`HATCH_HOOK_RUNTIME` providing `silent`/`wake`/`log`):
+**5. Start and verify.**
+
+```sh
+npm test                             # full suite, must be green
+GATEWAY_HOME=<gateway-home> npm start   # HTTP API on config.api_port
+```
+
+If no token is found, the server logs a warning and continues
+without Discord — it never exits for that. Verify with
+`GET /<bridge_token>/status`: `gateway_connected` true,
+`commit` the deployed hash, `pending` 0, `identity_name`
+your setup's name. The token value is never printed, logged,
+or committed; the `Bot ` prefix is stripped on read and
+added back only in the `Authorization` header.
+
+**6. Install the wake hook.** The hook script needs `sqlite3`
+and a `HATCH_HOOK_RUNTIME` providing `silent`/`wake`/`log`
+(under the hooks runtime; run by hand it falls back to
+plain-printing stubs, so it can be tested directly). Copy
+the script and tell it where the gateway home is — with a
+one-line file next to it, because the hook registration
+itself carries no environment:
 
 ```sh
 cp hooks/discord_bridge_pending.sh ~/hooks/scripts/
+echo "<gateway-home>" > ~/hooks/scripts/discord_bridge_pending.home
 cp scripts/recover.sh <gateway-home>/recover.sh
-# point GATEWAY_HOME at the directory holding queue.db + config.json
 ```
 
-Then the worker claims work with `GET /<bridge_token>/pending`
-and replies with `POST /<bridge_token>/reply`.
+Then register the hook with the runtime: any short id, script
+`~/hooks/scripts/discord_bridge_pending.sh`, poll interval
+**5 seconds** (the runtime minimum — this is where the poll
+interval lives; it is not a config value), and a worker
+prompt like:
+
+> You are <name>, the Discord bot in <server>. A hook woke
+> you because the Gateway SQLite queue has pending Discord
+> messages. The wake payload already carries place info:
+> records[] with id, channel_id, guild_id (null for DMs),
+> is_dm (1 = DM, 0 = guild), sender_id, mentioned_bot, plus
+> by_channel counts, dm_count and guild_count. Note Discord
+> snowflake ids exceed JS safe integers — treat ids as digit
+> strings when matching. Check the queue with GET
+> http://127.0.0.1:<api_port>/<bridge_token>/pending?limit=100
+> — read the bridge_token at runtime from
+> <gateway-home>/config.json, never print or paste any token.
+> For each claimed record, reply via POST /reply
+> {"in_reply_to": <record id>, "text": "<reply>",
+> "claim_token": <claim_token from /pending>} when it mentions
+> <name>, asks <name>, or <name> joining helps; otherwise POST
+> /ack {"id": <record id>, "claim_token": <claim_token from
+> /pending>}. A reply or ack without the current claim_token is
+> rejected as a stale claim. Do not reply twice to the same
+> record. Attachments, if any, are listed on the record with
+> local_path under the gateway dir — read them before replying
+> if relevant. Respect resolved settings via GET /settings
+> (who.replies, DM policy).
+
+Dry-run the hook first (it must stay silent on an empty queue
+and write no state), then enable it. The worker claims work
+with `GET /<bridge_token>/pending` and replies with
+`POST /<bridge_token>/reply`.
+
+### Updating the live Gateway (swap)
+
+When the repo has new commits, update the live Gateway in
+this order — never copy code over a running server without
+these steps:
+
+1. Pull and run the full test suite (`npm test` must be green).
+2. Disable the wake hook (so it cannot restart the old server
+   mid-swap).
+3. Back up the gateway home to `gateway-backup-YYYYMMDD-HHMM`
+   next to it.
+4. Copy the repo's `src/` (and `package.json`, `recover.sh`,
+   the hook script) into the gateway home; verify with `diff`.
+5. Write the **full** new commit hash into
+   `<gateway-home>/commit.txt` — the server resolves its
+   version from `$TWELVE_COMMIT`, else `commit.txt`, else
+   `git rev-parse` (the live copy has no `.git`, so a stale
+   `commit.txt` makes `/status` lie about the running code).
+6. Kill the old server by PID (`gateway.pid`), restart with
+   `<gateway-home>/recover.sh` (it waits for the HTTP API to
+   answer; a `connected=false` right after start is normal
+   until the Discord handshake completes — wait and re-check).
+7. Verify `/status`: connected true, commit the new hash,
+   pending 0, no fatal; `/settings` answers; re-enable the
+   hook and dry-run it (silent on an empty queue).
 
 ### Recovering after a VM restart (zero-token)
 
@@ -157,7 +282,7 @@ the code, `config.json`, `bot_token.txt`, `queue.db` and
    interval, and nobody is woken. Backoff: at most one start
    attempt per 60s; only after 5 failed starts in a row does
    the hook wake an agent, because that means something is
-   genuinely wrong (bad token file, broken `gateway.mjs`).
+   genuinely wrong (bad token file, broken `server.mjs`).
    Verified live 2026-12-03: killing the Gateway was followed
    by an automatic restart within ~10s, no wake.
 2. **By hand.** If you do not want to wait for the next poll,
@@ -214,7 +339,7 @@ never newly archived; own messages are never observed.
 `channel_id`, `authorized_ids`, `collaboration_channels` (guild
 channel ids whose messages are observed/archived without
 waking — issue #1, default `[]`), `queue.*`
-(retention/cap/vacuum/ hook wake limit), `wake.poll_interval_secs`,
+(retention/cap/vacuum/ hook wake limit),
 `identity.name` (this setup's name — per setup, not prescribed;
 "Twelve" in the example is only an example value), and:
 
@@ -237,12 +362,16 @@ Discord — it never exits for that. `settings.json` next to
 shows the shape: full `defaults`, a `dms` override, and one
 `channel:<guild>:<channel>` override — copy it to `settings.json`
 and edit it with the settings CLI (`node src/core/settings.mjs set
-<place> <key> <value>`), never from a chat message. A missing or
-invalid file fails safe to the built-in defaults.
+<place> <key> <value>`), never from a chat message. The example's
+channel ids are fake placeholders (100000000000000001 /
+100000000000000002) — replace them with your real guild and
+channel ids. A missing or invalid file fails safe to the built-in defaults.
 
-The wake poll interval has a runtime floor of 5 seconds:
-`wake.poll_interval_secs` below 5 is clamped to 5. Do not
-promise 1 second.
+The wake hook's poll interval is set when the hook is
+registered with the runtime (5 seconds, the runtime minimum).
+It is not a config value — there is no `wake.poll_interval_secs`
+in config.json, and nothing in the server or the hook reads
+one. Do not promise 1 second.
 
 ### HTTP API
 

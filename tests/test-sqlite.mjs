@@ -265,7 +265,7 @@ check(
   JSON.stringify({ last: st2.last_message_id, sends: st2.recent_sends }),
 );
 
-// 16. loadQueueConfig: defaults, clamping, invalid fallback; loadWakeConfig floor 5.
+// 16. loadQueueConfig: defaults, clamping, invalid fallback.
 {
   const dflt = {
     terminal_retention_days: 7, terminal_cap: 1000, sends_retention_secs: 600,
@@ -286,7 +286,7 @@ check(
     queue: { terminal_cap: "abc", terminal_retention_days: "x", hook_wake_limit: null, hook_cooldown_secs: "x" },
   });
   check(
-    "16 loadQueueConfig defaults/clamp/fallback + loadWakeConfig floor",
+    "16 loadQueueConfig defaults/clamp/fallback",
     eq(q.loadQueueConfig({}), dflt) &&
       eq(q.loadQueueConfig({ queue: "nope" }), dflt) &&
       clamped.terminal_cap === 2 &&
@@ -303,12 +303,7 @@ check(
       invalid.hook_wake_limit === 100 &&
       invalid.hook_cooldown_secs === 120 &&
       invalid.claim_lease_seconds === 900 &&
-      invalid.lease_recovery_interval_secs === 60 &&
-      q.loadWakeConfig({}).poll_interval_secs === 5 &&
-      q.loadWakeConfig({ wake: { poll_interval_secs: 1 } }).poll_interval_secs === 5 &&
-      q.loadWakeConfig({ wake: { poll_interval_secs: 30 } }).poll_interval_secs === 30 &&
-      q.loadWakeConfig({ wake: { poll_interval_secs: "x" } }).poll_interval_secs === 5 &&
-      q.loadWakeConfig({ wake: { poll_interval_secs: 99999 } }).poll_interval_secs === 3600,
+      invalid.lease_recovery_interval_secs === 60,
     JSON.stringify({ clamped, invalid }),
   );
 }

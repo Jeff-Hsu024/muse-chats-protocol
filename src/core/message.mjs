@@ -45,16 +45,6 @@
  *   (Discord author.bot, also set on webhook authors). Bot senders
  *   never enqueue (item 1) and their @ never counts as addressed
  *   (item 2); defaults to false when absent.
- * @property {boolean} [mentioned_other_bot] — a human sender
- *   explicitly @-mentioned a bot other than self (Discord mentions
- *   entry with bot:true and an id != bot_id). A message that
- *   addresses another bot is not for self; defaults to false.
- * @property {boolean} [bot_addressed] — a bot sender @-mentioned
- *   self or replied to one of self's messages. Only meaningful for
- *   bot senders; bot senders never enqueue at all (item 1), so this
- *   is an ingress-time signal only. For human senders, the item-3
- *   greeting short-circuit lives in isGreetingOnly (settings.mjs).
- *   Defaults to false.
  * @property {string} text
  * @property {boolean} mentioned — the bot was mentioned / addressed
  * @property {string[]} [mentioned_user_ids] — explicit user mentions
@@ -248,12 +238,6 @@ export function normalizeMessage(partial = {}) {
       (p.author != null && typeof p.author === "object" && p.author.bot === true),
     text: p.text ?? "",
     mentioned: p.mentioned ?? p.mentioned_bot ?? false,
-    // Harness addressee signals (2026-12-03, Chieh confirmed):
-    // which bot a human addressed, and whether a bot addressed self.
-    // Both default to false; the enqueue gate reads them, and the
-    // queue DB does not persist them (they are ingress-time signals).
-    mentioned_other_bot: p.mentioned_other_bot === true,
-    bot_addressed: p.bot_addressed === true,
     mentioned_user_ids: mentionedUserIds,
     mention_everyone: p.mention_everyone === true,
     reply_to: replyTo

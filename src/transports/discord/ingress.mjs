@@ -44,6 +44,10 @@ export const DEFAULT_GATEWAY_URL = "wss://gateway.discord.gg/?v=10&encoding=json
 
 // Intents: Guilds (1) | GuildMessages (512) | GuildMessageReactions
 // (1024) | DirectMessages (4096) | MessageContent (32768) = 38401
+// MessageContent is a PRIVILEGED intent: it must be switched on in
+// the Developer Portal (application → Bot → Privileged Gateway
+// Intents → Message Content Intent), or the bot receives message
+// events with empty text and can never reply to anything.
 export const DEFAULT_INTENTS = 1 | 512 | 1024 | 4096 | 32768;
 
 export const MAX_RECONNECT_ATTEMPTS = 50;

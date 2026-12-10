@@ -56,24 +56,20 @@ import {
  */
 
 // Registration with the shared core registry (src/core/transport.mjs).
-// The registry is built by a parallel workstream and may not exist yet;
-// a static import would break this module when it is absent, so the
-// registration is a best-effort dynamic import of the exact specifier
-// the contract names ('../../core/transport.mjs'). When the registry
-// exists this module registers itself at load; when it does not, the
-// adapter still works standalone via its factory export.
+// Each adapter self-registers on load via a dynamic import, so the
+// registry itself is what createTransport() consults.
 try {
   const { registerTransport } = await import("../../core/transport.mjs");
   registerTransport("discord", createDiscordTransport);
 } catch {
-  // Registry not present yet — adapter remains usable directly.
+  // Registry not present — adapter remains usable directly.
 }
 
 export const DISCORD_API_BASE = "https://discord.com/api/v10";
 export const MAX_CHUNK_CHARS = 1900;
-export const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024; // 25 MB, same cap as gateway.mjs
+export const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024; // 25 MB, same cap as the server's send path
 
-/** Code-point-safe split, same rule as live (gateway.mjs splitText). */
+/** Code-point-safe split (first chunk carries files). */
 export function splitText(text, maxChars = MAX_CHUNK_CHARS) {
   const chars = Array.from(text ?? "");
   if (chars.length === 0) return [""];
@@ -231,19 +227,46 @@ export function createDiscordTransport(config = {}) {
     return fetchImpl;
   }
 
+  /**
+   * One request with a single retry on Discord 429 (rate limit):
+   * wait out Retry-After (capped at 10s) and try once more. A 429
+   * means the request was rejected, not processed, so the retry
+   * cannot duplicate a message. Other failures throw immediately.
+   */
+  async function requestWithRetry(makeRequest) {
+    let res = await makeRequest();
+    if (res?.status === 429) {
+      let waitMs = 1000;
+      try {
+        const raw = res.headers?.get?.("retry-after");
+        const retryAfter = raw == null ? NaN : Number(raw);
+        if (Number.isFinite(retryAfter) && retryAfter >= 0) {
+          waitMs = Math.min(retryAfter * 1000, 10000);
+        }
+      } catch {
+        /* fall through with the 1s default */
+      }
+      await new Promise((r) => setTimeout(r, waitMs));
+      res = await makeRequest();
+    }
+    return res;
+  }
+
   async function api(path, { method = "GET", body, signal } = {}) {
     const t = currentToken();
     if (!t) throw new Error("Discord transport: token missing");
-    const res = await requireFetch()(`${apiBase}${path}`, {
-      method,
-      headers: {
-        Authorization: `Bot ${t}`,
-        "User-Agent": userAgent,
-        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      ...(signal ? { signal } : {}),
-    });
+    const res = await requestWithRetry(() =>
+      requireFetch()(`${apiBase}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bot ${t}`,
+          "User-Agent": userAgent,
+          ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        ...(signal ? { signal } : {}),
+      }),
+    );
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
       throw new Error(
@@ -284,13 +307,12 @@ export function createDiscordTransport(config = {}) {
         path.basename(filePath),
       );
     });
-    const res = await requireFetch()(
-      `${apiBase}/channels/${channelId}/messages`,
-      {
+    const res = await requestWithRetry(() =>
+      requireFetch()(`${apiBase}/channels/${channelId}/messages`, {
         method: "POST",
         headers: { Authorization: `Bot ${currentToken()}`, "User-Agent": userAgent },
         body: form,
-      },
+      }),
     );
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
@@ -387,12 +409,13 @@ export function createDiscordTransport(config = {}) {
 
     /**
      * Deliver an already-canonical Message to the registered handler.
-     * This is the wiring point for gateway.mjs: the Gateway maps each
-     * MESSAGE_CREATE to canonical form (mapDiscordMessageToCanonical)
-     * and calls deliverCanonical(canonical). For convenience it also
-     * accepts a raw Discord message object (one with author/content
-     * and no `platform` field) and maps it first. Returns whatever
-     * the handler returns, or undefined when no handler is set.
+     * This is the wiring point for the Gateway ingress (ingress.mjs):
+     * the Gateway maps each MESSAGE_CREATE to canonical form
+     * (mapDiscordMessageToCanonical) and calls deliverCanonical(canonical).
+     * For convenience it also accepts a raw Discord message object
+     * (one with author/content and no `platform` field) and maps it
+     * first. Returns whatever the handler returns, or undefined when
+     * no handler is set.
      */
     deliverCanonical(msg) {
       if (!handler) return undefined;
@@ -433,15 +456,18 @@ export function createDiscordTransport(config = {}) {
       for (let i = 0; i < chunks.length; i++) {
         const replyTo = i === 0 ? (opts.reply_to_message_id ?? null) : null;
         let created;
-        if (i === 0 && files.length > 0) {
-          created = await sendMultipart(
-            channelId,
-            chunks[i],
-            replyTo,
-            files,
-          );
-        } else {
-          created = await sendJson(channelId, chunks[i], replyTo);
+        try {
+          if (i === 0 && files.length > 0) {
+            created = await sendMultipart(channelId, chunks[i], replyTo, files);
+          } else {
+            created = await sendJson(channelId, chunks[i], replyTo);
+          }
+        } catch (err) {
+          // A multi-chunk send that died part-way: attach the ids
+          // that already landed so the caller can report (and a
+          // retry can account for) the chunks already sent.
+          err.sentIds = [...ids];
+          throw err;
         }
         ids.push(created?.id != null ? String(created.id) : null);
       }
@@ -493,7 +519,7 @@ export function createDiscordTransport(config = {}) {
       if (!t) throw new Error("Discord transport: token missing");
       const res = await requireFetch()(`${apiBase}/channels/${channelId}/typing`, {
         method: "POST",
-        headers: { Authorization: `Bot ${t}` },
+        headers: { Authorization: `Bot ${t}`, "User-Agent": userAgent },
       });
       if (!res.ok) {
         const detail = await res.text().catch(() => "");

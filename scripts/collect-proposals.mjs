@@ -61,7 +61,6 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -93,10 +92,12 @@ export function defaultArchiveDir() {
   const home =
     process.env.GATEWAY_HOME ||
     process.env.BRIDGE_HOME ||
-    path.join(
-      os.homedir(),
-      "workspace/goals/twelve-discord-bot-in-jokernov-discord/gateway",
+    "";
+  if (!home) {
+    throw new Error(
+      "no archive dir: pass --archive-dir or set GATEWAY_HOME to the gateway home",
     );
+  }
   return path.join(home, "archive");
 }
 
@@ -296,7 +297,7 @@ export function renderDigest(digest, { channel, sourceFile, generatedAt }) {
 function usage() {
   return [
     "Usage: node scripts/collect-proposals.mjs --channel <channel_id> [options]",
-    "  --archive-dir <dir>   archive JSONL directory (default: $GATEWAY_HOME/archive)",
+    "  --archive-dir <dir>   archive JSONL directory (default: $GATEWAY_HOME/archive; set GATEWAY_HOME or pass --archive-dir)",
     "  --owner-id <user_id>  split this sender into the owner section",
     "  --since <ISO 8601>    only entries at/after this time",
     "  --until <ISO 8601>    only entries before this time",
@@ -324,7 +325,14 @@ function main(argv) {
     console.error(usage());
     return 2;
   }
-  const archiveDir = args.archiveDir ? path.resolve(args.archiveDir) : defaultArchiveDir();
+  let archiveDir;
+  try {
+    archiveDir = args.archiveDir ? path.resolve(args.archiveDir) : defaultArchiveDir();
+  } catch (err) {
+    console.error(`collect-proposals: ${err.message}`);
+    console.error(usage());
+    return 2;
+  }
   const file = path.join(archiveDir, `${args.channel}.jsonl`);
   const ownerId = args.ownerId ?? readOwnerIdFromConfig(archiveDir);
   const entries = readArchiveEntries(file);

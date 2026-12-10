@@ -71,7 +71,7 @@
  * Config: config.json in TWELVE_HOME, else GATEWAY_HOME, else the
  * current directory. Missing config.json -> exit 1 with a clear
  * message; one is never created. DB path: config.db_path, else
- * TWELVE_DB_PATH / GATEWAY_DB_PATH, else ./queue.db. Discord token:
+ * TWELVE_DB_PATH / GATEWAY_DB_PATH, else <home>/queue.db. Discord token:
  * bot_token.txt next to config.json, else DISCORD_BOT_TOKEN; a
  * missing token for an enabled discord transport logs a warning
  * and the server continues without that transport — it never
@@ -146,7 +146,6 @@ void createMemoryTransport;
 
 export const CLAIM_LEASE_SECONDS = 900;
 export const SEND_GATE_WINDOW = 120;
-export const DEFAULT_BOT_ID = "1577877116727590912";
 export const DEFAULT_API_PORT = 29302;
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SEND_FILE_BYTES = 25 * 1024 * 1024;
@@ -212,6 +211,27 @@ export function loadConfigFile(home) {
 
 function stripBotPrefix(token) {
   return String(token).replace(/^Bot\s+/i, "");
+}
+
+/**
+ * A config id (bot_id, guild_id, channel_id, owner_user_id) must be
+ * a Discord snowflake — a digit string — when present. A leftover
+ * placeholder from config.example.json ("YOUR_BOT_ID") or a typo
+ * fails fast here instead of silently breaking own-message
+ * detection, DM policy, and the addressing filters. Absent means
+ * unknown (null): the Discord transport confirms the bot id via
+ * GET /users/@me on connect, and the enqueue gates fail open
+ * without it.
+ */
+function requireSnowflake(value, key) {
+  if (value === undefined || value === null || value === "") return null;
+  const s = String(value);
+  if (!/^\d+$/.test(s)) {
+    throw new Error(
+      `config.${key} must be a Discord snowflake id (digit string), got ${JSON.stringify(value)} — copy it from the Developer Portal (bot id) or Discord with Developer Mode on (Copy ID)`,
+    );
+  }
+  return s;
 }
 
 /**
@@ -425,6 +445,18 @@ function resolveLocalFile(home, p) {
     return { ok: false, error: "file not found" };
   }
   if (!stat.isFile()) return { ok: false, error: "file path is not a file" };
+  // statSync follows symlinks: resolve the real path and re-check,
+  // so a symlink inside home pointing outside cannot smuggle a
+  // file in (the README promises "no absolute paths outside it").
+  try {
+    const real = fs.realpathSync(abs);
+    const realHome = fs.realpathSync(home);
+    if (real !== realHome && !real.startsWith(realHome + path.sep)) {
+      return { ok: false, error: "file path outside home" };
+    }
+  } catch {
+    return { ok: false, error: "file not found" };
+  }
   if (stat.size > MAX_SEND_FILE_BYTES) return { ok: false, error: "file exceeds 25 MB" };
   return { ok: true, path: abs, name: path.basename(abs), size: stat.size };
 }
@@ -534,12 +566,22 @@ export async function createServer(options = {}) {
   const dbDir = path.dirname(path.resolve(dbPath));
   const archiveDir = path.join(dbDir, "archive");
   const attachmentsDir = path.join(dbDir, "attachments");
-  const ownerId = config.owner_user_id || null;
+  const ownerId = requireSnowflake(config.owner_user_id, "owner_user_id");
   // Own bot identity, known at setup: config.bot_id first, then
   // confirmed by the Discord transport's GET /users/@me in
   // connect() below (the harness reads this same variable, so the
-  // addressing filters always use the confirmed identity).
-  let botId = config.bot_id ? String(config.bot_id) : DEFAULT_BOT_ID;
+  // addressing filters always use the confirmed identity). No
+  // hardcoded fallback: a setup that copies this repo must never
+  // inherit another bot's id.
+  let botId = requireSnowflake(config.bot_id, "bot_id");
+  if (!botId) {
+    log("config.bot_id not set; own identity will be confirmed via GET /users/@me after connect");
+  }
+  // Validate the remaining ids now so a placeholder left in
+  // config.json fails fast at startup instead of silently
+  // misrouting sends or DM policy.
+  requireSnowflake(config.guild_id, "guild_id");
+  requireSnowflake(config.channel_id, "channel_id");
   const queueConfig = loadQueueConfig(config);
   // Claim lease (issue #3): a worker owns a claimed record for
   // queueConfig.claim_lease_seconds (default 900s). The server
@@ -927,15 +969,23 @@ export async function createServer(options = {}) {
       return [503, { ok: false, error: `transport not connected: ${platform}` }];
     }
     const files = opts.files || [];
-    const fp = sendFingerprint(
-      "msg",
-      channelId,
-      JSON.stringify({
-        text: text || "",
-        reply_to: opts.replyToMessageId != null ? String(opts.replyToMessageId) : null,
-        files: files.map((f) => ({ name: path.basename(f), size: fs.statSync(f).size })),
-      }),
-    );
+    let fp;
+    try {
+      fp = sendFingerprint(
+        "msg",
+        channelId,
+        JSON.stringify({
+          text: text || "",
+          reply_to: opts.replyToMessageId != null ? String(opts.replyToMessageId) : null,
+          files: files.map((f) => ({ name: path.basename(f), size: fs.statSync(f).size })),
+        }),
+      );
+    } catch (err) {
+      // A file that vanished between resolveLocalFile and the send
+      // must be a 502, not an uncaught throw out of the handler.
+      log(`send failed: platform=${platform} channel=${channelId} error=${err.message}`);
+      return [502, { ok: false, error: err.message || "send failed" }];
+    }
     if (!gateReserve(db, fp, channelId, opts.recordId ?? null, queueConfig.sends_retention_secs)) {
       log(`duplicate send blocked: channel=${channelId}`);
       return [409, { ok: false, error: "duplicate send blocked" }];
@@ -968,7 +1018,11 @@ export async function createServer(options = {}) {
     } catch (err) {
       gateRelease(db, fp);
       log(`send failed: platform=${platform} channel=${channelId} error=${err.message}`);
-      return [502, { ok: false, error: err.message || "send failed" }];
+      // A multi-chunk send that died part-way: tell the caller how
+      // many chunks already landed, so a retry does not blindly
+      // resend them (the transport attaches sentIds to the error).
+      const chunksSent = Array.isArray(err.sentIds) ? err.sentIds.filter((id) => id != null).length : 0;
+      return [502, { ok: false, error: err.message || "send failed", chunks_sent: chunksSent }];
     }
     sentIds = (Array.isArray(sentIds) ? sentIds : [sentIds])
       .filter((id) => id != null)
@@ -1425,11 +1479,21 @@ async function main() {
     console.error(`${logName}: config.json missing bridge_token; cannot start API`);
     process.exit(1);
   }
+  if (config.bridge_token === "__BRIDGE_TOKEN__") {
+    console.error(
+      `${logName}: config.json still has the example bridge_token "__BRIDGE_TOKEN__" — replace it with a long random string (e.g. node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")`,
+    );
+    process.exit(1);
+  }
   const ctx = await createServer({ home, config });
   log(
     `version=${ctx.versionInfo.version ?? "unknown"} commit=${ctx.versionInfo.commit ? ctx.versionInfo.commit.slice(0, 7) : "unknown"}`,
   );
   const port = Number(config.api_port || DEFAULT_API_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`${logName}: config.api_port must be a port number 1-65535, got ${JSON.stringify(config.api_port)}`);
+    process.exit(1);
+  }
   ctx.httpServer.listen(port, "0.0.0.0", () => {
     log(`HTTP API listening on 0.0.0.0:${port} (home=${home})`);
   });

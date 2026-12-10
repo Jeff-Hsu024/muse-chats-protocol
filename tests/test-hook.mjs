@@ -47,6 +47,18 @@
  *       failures file), even while the gateway is running — the
  *       old code rewrote failures on every poll and mkdir -p'd
  *       the state dir unconditionally.
+ *   H23 no GATEWAY_HOME and no discord_bridge_pending.home file
+ *       next to the script -> silent "not configured", never a
+ *       guess at someone else's gateway path.
+ *   H24 the .home file next to the script resolves the gateway
+ *       home when no env is set (proven with a copied script in
+ *       a temp dir, so the repo never gains a .home file).
+ *   H25 dry-run never adopts a pidfile: a running server with
+ *       no gateway.pid stays pidfile-less after a dry run, while
+ *       a live run adopts it (positive control).
+ *   H26 no HATCH_HOOK_RUNTIME at all -> the plain-printing
+ *       stubs still produce exactly one terminal line, so the
+ *       script can be run and tested by hand.
  *
  * Uses a minimal HATCH_HOOK_RUNTIME stub providing silent/wake/log
  * that print one parseable line each. Fake tokens only; the hook
@@ -159,7 +171,7 @@ function sha256(file) {
   return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
-console.log("Hook tests (22)");
+console.log("Hook tests (26)");
 
 // H1: pending 0 -> silent.
 {
@@ -538,6 +550,94 @@ const OTHER_SENDER = "123456789012345678";
   }
 }
 
-console.log(`\ntest-hook: PASS ${pass}/22  FAIL ${fail}`);
+// H23: no GATEWAY_HOME / BRIDGE_HOME and no .home file next to
+// the script -> silent "not configured", never a guess at
+// someone else's gateway path. The repo must not contain a
+// .home file (it is per-setup state, written at setup time).
+{
+  const home = makeHome("nohome");
+  makeDb(home, [guildRow(1, "pending")]);
+  const homeFile = path.join(REPO, "hooks", "discord_bridge_pending.home");
+  const env = { ...process.env, HATCH_HOOK_RUNTIME: STUB, HOME: fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-nohome-")) };
+  delete env.GATEWAY_HOME;
+  delete env.BRIDGE_HOME;
+  const r = spawnSync("bash", [HOOK], { env, encoding: "utf-8" });
+  const d = decision(r);
+  check(
+    "H23 no gateway home configured -> silent 'not configured', no guess",
+    !fs.existsSync(homeFile) && d.kind === "silent" && /not configured/i.test(d.message || ""),
+    `homeFile=${fs.existsSync(homeFile)} kind=${d.kind} msg=${d.message}`,
+  );
+}
+
+// H24: the .home file next to the script resolves the gateway
+// home when no env is set. Proven with a copy of the script in
+// a temp dir (never in the repo), so the repo stays clean.
+{
+  const home = makeHome("homefile");
+  makeDb(home, [guildRow(3, "pending")]);
+  const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-script-"));
+  const hookCopy = path.join(scriptDir, "discord_bridge_pending.sh");
+  fs.copyFileSync(HOOK, hookCopy);
+  fs.writeFileSync(path.join(scriptDir, "discord_bridge_pending.home"), `${home}\n`, "utf-8");
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-homefile-"));
+  const env = { ...process.env, HATCH_HOOK_RUNTIME: STUB, HOME: fakeHome };
+  delete env.GATEWAY_HOME;
+  delete env.BRIDGE_HOME;
+  const r = spawnSync("bash", [hookCopy], { env, encoding: "utf-8" });
+  const d = decision(r);
+  check(
+    "H24 .home file resolves gateway home without env -> wake count 1",
+    d.kind === "wake" && d.payload?.count === 1 && JSON.stringify(d.payload?.ids) === "[3]",
+    JSON.stringify(d.raw),
+  );
+}
+
+// H25: dry-run never adopts a pidfile. A running server with no
+// gateway.pid stays pidfile-less after a dry run; a live run
+// adopts it (positive control that adoption still works).
+{
+  const home = makeHome("adopt");
+  makeDb(home, [guildRow(1, "pending")]);
+  const gwDir = path.join(home, "src", "app");
+  fs.mkdirSync(gwDir, { recursive: true });
+  fs.writeFileSync(path.join(gwDir, "server.mjs"), "setInterval(() => {}, 1000);\n", "utf-8");
+  const dummy = spawn("node", [path.join(gwDir, "server.mjs")], { stdio: "ignore" });
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-adopt-"));
+  try {
+    const pidFile = path.join(home, "gateway.pid");
+    const dry = decision(runHook(home, { HOME: fakeHome, HATCH_HOOK_DRY_RUN: "1" }));
+    const dryNoPid = !fs.existsSync(pidFile);
+    const live = decision(runHook(home, { HOME: fakeHome }));
+    const livePid = fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf-8").trim() === String(dummy.pid);
+    check(
+      "H25 dry-run does not adopt pidfile; live run does",
+      dry.kind === "wake" && dryNoPid && live.kind === "wake" && livePid,
+      `dry=${dry.kind} dryNoPid=${dryNoPid} live=${live.kind} livePid=${livePid}`,
+    );
+  } finally {
+    dummy.kill();
+  }
+}
+
+// H26: no HATCH_HOOK_RUNTIME at all -> the plain-printing stubs
+// still produce exactly one terminal line, so the script can be
+// run and tested by hand outside the hooks runtime.
+{
+  const home = makeHome("noruntime");
+  makeDb(home, [guildRow(1, "replied")]);
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "twelve-hook-noruntime-"));
+  const env = { ...process.env, HOME: fakeHome, GATEWAY_HOME: home };
+  delete env.HATCH_HOOK_RUNTIME;
+  const r = spawnSync("bash", [HOOK], { env, encoding: "utf-8" });
+  const d = decision(r);
+  check(
+    "H26 no HATCH_HOOK_RUNTIME -> stub still yields exactly one silent line",
+    d.kind === "silent" && r.status === 0,
+    `kind=${d.kind} exit=${r.status} lines=${JSON.stringify((r.stdout || "").split("\n").filter(Boolean))}`,
+  );
+}
+
+console.log(`\ntest-hook: PASS ${pass}/26  FAIL ${fail}`);
 if (failures.length) console.log(`failures: ${failures.join("; ")}`);
 process.exitCode = fail === 0 ? 0 : 1;

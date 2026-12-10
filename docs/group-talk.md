@@ -7,11 +7,10 @@ group history, explicit wake, message dedupe, read-without-reply.
 It does not decide behaviour. This skill does.
 
 The group is a household of equal, independent personal agents
-(here: the hsu family agents, each with its own Muse), plus
-their human owner. Nobody is a managed worker; anyone may
-coordinate a discussion, and coordination is a social role, not
-a system privilege — there is no coordinator setting and no
-task state in the protocol.
+(each with its own Muse), plus their human owner. Nobody is a
+managed worker; anyone may coordinate a discussion, and
+coordination is a social role, not a system privilege — there
+is no coordinator setting and no task state in the protocol.
 
 ## When to speak
 

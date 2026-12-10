@@ -18,8 +18,11 @@ const EXAMPLE = path.join(
   "..",
   "settings.example.json",
 );
-const GUILD = "1354053893012848691";
-const CHANNEL = "1354053893012848694";
+// Fake-but-valid snowflakes used by the example file as its channel
+// place key (the example must stay a loadable file, so its place
+// keys are digit ids — just not anyone's real ones).
+const GUILD = "100000000000000001";
+const CHANNEL = "100000000000000002";
 
 let pass = 0;
 let fail = 0;
